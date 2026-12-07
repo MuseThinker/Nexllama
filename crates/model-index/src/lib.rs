@@ -353,6 +353,13 @@ pub fn scan(dir: &Path) -> Result<Vec<serde_json::Value>, String> {
                 .and_then(|n| n.to_str())
                 .unwrap_or("model")
                 .to_string();
+            // Same rule as inside a folder: a split model is one model, and the
+            // shards after the first are fragments. Without this, pointing the
+            // library at a split model's own folder offered three "models" that
+            // differed only by shard number.
+            if is_later_shard(&filename) {
+                continue;
+            }
             let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
             loose.push(serde_json::json!({
                 "filename": filename,
