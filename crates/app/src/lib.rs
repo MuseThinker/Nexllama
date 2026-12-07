@@ -1298,8 +1298,9 @@ fn try_spawn_backend(
 /// to.
 ///
 /// Returns `Ok` both when the port answers and when the process is still alive
-/// but slow: loading a startup model happens before the socket is bound, and
-/// failing a start that is merely slow would be worse than not checking.
+/// but slow: a slow start is not a failed one, and failing it would be worse
+/// than not checking. (The daemon binds before it loads a startup model, so a
+/// long load no longer keeps the port dark; this is only a guard for the rest.)
 fn wait_ready(child: &mut Child, host: &str, port: u16, timeout: Duration) -> Result<(), String> {
     let probe = match host.trim() {
         // Unspecified addresses accept every interface, so loopback answers.

@@ -170,8 +170,16 @@ pub fn from_size(bytes: u64, hardware: HardwareProfile) -> FitReport {
 /// not, and an unmeasured model is still allowed to load.
 pub fn fit_unmeasured(path: &Path, n_ctx: u32, reason: &str) -> Result<FitReport> {
     let hardware = probe()?;
+    // The same answer a load makes, rather than the training length alone: a
+    // 33 GB checkpoint on a 48 GB card is not offered 64k of cache, because the
+    // weights leave nowhere near that much room.
     let suggested_ctx = if n_ctx == 0 {
-        train_ctx(path).map(|c| c.clamp(MIN_CTX, AUTO_CTX_CAP))
+        Some(auto_ctx(
+            crate::model_class_of(path),
+            train_ctx(path),
+            ModelFootprint::of(path),
+            &hardware,
+        ))
     } else {
         None
     };
@@ -197,9 +205,12 @@ pub fn fit(path: &Path, n_ctx: u32) -> Result<FitReport> {
     // the model was trained for, capped. This is the ceiling the KV cache is
     // sized against; llama.cpp then reports the largest context that fits.
     let target = if n_ctx == 0 {
-        train_ctx(path)
-            .unwrap_or(DEFAULT_AUTO_CTX)
-            .clamp(MIN_CTX, AUTO_CTX_CAP)
+        auto_ctx(
+            crate::model_class_of(path),
+            train_ctx(path),
+            ModelFootprint::of(path),
+            &hardware,
+        )
     } else {
         n_ctx
     };

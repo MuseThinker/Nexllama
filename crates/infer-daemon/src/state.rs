@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -323,6 +323,15 @@ impl Default for Routing {
 #[derive(Clone)]
 pub struct AppState {
     pub inner: Arc<Mutex<DaemonState>>,
+    /// Ids whose weights are being loaded right now.
+    ///
+    /// The daemon binds its port before it loads a startup model, so for minutes
+    /// the library shows an empty service while a 33 GB checkpoint is coming up
+    /// behind it — and a click on Load in that window would start a *second*
+    /// copy. Two copies do not share weights, they share the card. Kept outside
+    /// `inner` so the set can be read without the model lock, and released from
+    /// a `Drop` so a failed or cancelled load cannot leave it stuck.
+    pub loading: Arc<std::sync::Mutex<HashSet<String>>>,
     /// Configured cloud providers, with their keys. Independent of `inner` so a
     /// request that routes to a cloud provider never contends with (or holds)
     /// the model lock while its upstream call is in flight.
@@ -402,6 +411,7 @@ impl AppState {
             server_parallel: 4,
             server: Arc::new(tokio::sync::Mutex::new(None)),
             require_token_local: false,
+            loading: Arc::new(std::sync::Mutex::new(HashSet::new())),
             inner: Arc::new(Mutex::new(DaemonState {
                 models: HashMap::new(),
                 tts: HashMap::new(),
@@ -458,6 +468,57 @@ impl AppState {
         let guard = self.inner.lock().await;
         guard.models.get(id).map(|l| l.stats.clone())
     }
+
+    /// Claim the load slot for `id`, or `None` if it is already being loaded.
+    ///
+    /// The returned guard releases the slot when it goes out of scope, so every
+    /// exit from a load — success, engine error, early refusal — frees it
+    /// without a matching release call at each one.
+    pub fn begin_load(&self, id: &str) -> Option<LoadSlot> {
+        {
+            let mut set = self.loading.lock().unwrap_or_else(|e| e.into_inner());
+            if !set.insert(id.to_string()) {
+                return None;
+            }
+        }
+        Some(LoadSlot {
+            set: self.loading.clone(),
+            id: id.to_string(),
+        })
+    }
+
+    /// Whether `id` is being loaded by someone else at this moment.
+    pub fn is_loading(&self, id: &str) -> bool {
+        self.loading
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(id)
+    }
+
+    /// Every id with a load in progress, sorted.
+    ///
+    /// Reported by `/health` so a caller — the desktop app, a script — can tell
+    /// "nothing is loaded" from "something is still coming up".
+    pub fn loading_now(&self) -> Vec<String> {
+        let set = self.loading.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ids: Vec<String> = set.iter().cloned().collect();
+        ids.sort();
+        ids
+    }
+}
+
+/// The claim on an id's load slot, released when the load ends.
+pub struct LoadSlot {
+    set: Arc<std::sync::Mutex<HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for LoadSlot {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.set.lock() {
+            set.remove(&self.id);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -471,6 +532,24 @@ mod tests {
             first_token_ms: ttft,
             ..Default::default()
         }
+    }
+
+    /// Two loads of one id must not both start: they would need two copies of
+    /// the same weights on the same card. The slot also has to come back when a
+    /// load ends, however it ends.
+    #[test]
+    fn a_load_slot_is_exclusive_and_released_on_drop() {
+        let st = AppState::new(Duration::ZERO, LoadConfig::new(""));
+        let first = st.begin_load("qwen").expect("first claim wins");
+        assert!(st.is_loading("qwen"));
+        assert_eq!(st.loading_now(), ["qwen"]);
+        assert!(
+            st.begin_load("qwen").is_none(),
+            "a second load of the same id has to wait, not start"
+        );
+        drop(first);
+        assert!(!st.is_loading("qwen"));
+        assert!(st.begin_load("qwen").is_some(), "the slot is reusable");
     }
 
     #[test]

@@ -374,14 +374,67 @@ pub fn scan(dir: &Path) -> Result<Vec<serde_json::Value>, String> {
     // Listing those as five separate models asked which one to load, and every
     // answer except the weights was wrong.
     sort_files(&mut loose);
-    bundles.extend(root_bundles(loose));
-    bundles.sort_by(|a, b| {
+
+    // A projector or a drafter often sits beside the model's folder rather than
+    // inside it — the usual HuggingFace layout is weights in a subfolder and
+    // `mmproj` at the repo root — and that file belongs to the model, not to a
+    // row of its own. Attach it when exactly one bundle is missing that file;
+    // two candidates on either side means it cannot be known whose it is, and a
+    // wrong attachment is worse than an extra row.
+    let mut companions = Vec::new();
+    let mut standalone = Vec::new();
+    for file in loose {
+        match file["role"].as_str() {
+            Some("projector") | Some("draft") => companions.push(file),
+            _ => standalone.push(file),
+        }
+    }
+
+    let mut rows = bundles;
+    rows.extend(root_bundles(standalone));
+    for file in companions {
+        let role = file["role"].as_str().unwrap_or_default().to_string();
+        // Its own level first: an `MTP/` folder beside a checkpoint at the root
+        // is that checkpoint's drafter, not the drafter of an unrelated model in
+        // a subfolder. Only when nothing at this level can take it does the
+        // single-model fallback apply, which is the HuggingFace layout of
+        // weights in a subfolder and `mmproj` at the root.
+        let mut targets: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                b["main"].is_string()
+                    && b[role.as_str()].is_null()
+                    && b["dir"].as_str().unwrap_or("").is_empty()
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if targets.is_empty() {
+            targets = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b["main"].is_string() && b[role.as_str()].is_null())
+                .map(|(i, _)| i)
+                .collect();
+        }
+        match targets.as_slice() {
+            [only] => {
+                let mut files = rows[*only]["files"].as_array().cloned().unwrap_or_default();
+                files.push(file.clone());
+                let name = rows[*only]["name"].as_str().unwrap_or("model").to_string();
+                let dir = rows[*only]["dir"].as_str().unwrap_or("").to_string();
+                rows[*only] = bundle(&name, &dir, files);
+            }
+            _ => rows.push(bundle(&stem_of(file["filename"].as_str()), "", vec![file])),
+        }
+    }
+    rows.sort_by(|a, b| {
         a["name"]
             .as_str()
             .unwrap_or("")
             .cmp(b["name"].as_str().unwrap_or(""))
     });
-    Ok(bundles)
+    Ok(rows)
 }
 
 #[cfg(test)]

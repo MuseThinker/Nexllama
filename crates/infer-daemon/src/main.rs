@@ -338,173 +338,196 @@ async fn main() -> anyhow::Result<()> {
         .with_server(args.server_exe.clone(), args.server_parallel)
         .with_require_token_local(args.require_token_local);
 
-    let mut first = true;
-    for (i, model) in args.model.iter().enumerate() {
-        // Projector and draft file describe *this* model, so they are resolved
-        // per model and never left in `base`: `base` is also where a later load
-        // from the library starts from, and it has its own files to bring.
-        let one = |values: &[PathBuf]| {
-            if values.len() == 1 {
-                values.first().cloned()
-            } else {
-                values.get(i).cloned()
-            }
-        };
-        let mut cfg = base.clone();
-        cfg.model_path = model.clone().into();
-        cfg.mmproj = one(&args.mmproj);
-        cfg.draft_model = one(&args.draft_model);
-        // `--load-mtp` is daemon-wide, but only a generation model that
-        // actually ships the head may act on it. Without this, auto-loading an
-        // embedding model beside a chat model made every startup model ask for
-        // a head, so the flag had to be dropped for all of them — and MTP
-        // silently disappeared after a restart.
-        if cfg.load_mtp
-            && !(infer_core::model_class_of(std::path::Path::new(model)) == "llm"
-                && infer_core::has_mtp(std::path::Path::new(model)))
-        {
-            cfg.load_mtp = false;
-            // `--mtp-n-max` also implies the head (`load_mtp || mtp_n_max > 0`),
-            // so clearing only the flag would still ask an embedding model to
-            // draft and fail its load.
-            cfg.mtp_n_max = 0;
-        }
-        cfg.draft_n_max = args.draft_n_max;
-        // An automatic context is sized here exactly as it is on `/admin/load`.
-        // Zero must not reach llama.cpp: it reads 0 as "the model's own default",
-        // which for a long-context checkpoint means the full 256k KV cache —
-        // most of the card, for a context nobody asked for.
-        if cfg.n_ctx == 0 {
-            if let Ok(hardware) = infer_core::hwprofile::probe() {
-                let path = std::path::Path::new(model);
-                cfg.n_ctx = infer_core::fit::auto_ctx_kv(
-                    infer_core::model_class_of(path),
-                    infer_core::fit::train_ctx(path),
-                    infer_core::fit::ModelFootprint::of(path),
-                    &hardware,
-                    cfg.cache_type_k == infer_core::KvCacheType::Q8_0,
-                );
-                tracing::info!(n_ctx = cfg.n_ctx, "context sized automatically");
-            }
-        }
-        let path = cfg.model_path.clone();
-        let draft_model = cfg
-            .draft_model
-            .as_ref()
-            .map(|p| p.to_string_lossy().to_string());
-        let mmproj = cfg.mmproj.as_ref().map(|p| p.to_string_lossy().to_string());
-        let id = Path::new(model)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("model")
-            .to_string();
-        let n_gpu_layers = cfg.n_gpu_layers;
-        let n_ctx = cfg.n_ctx;
-        let load_mtp = cfg.load_mtp;
-        // Kept so this model can be reloaded after the idle reaper frees it.
-        let config = cfg.clone();
-
-        // Speech models do not go through `Engine::load`: their output is audio,
-        // and llama.cpp serves them from the `llama-tts` sidecar. Register the
-        // pairing now so `/v1/audio/speech` works from the first request.
-        if infer_core::model_class_of(Path::new(model)) == "tts" {
-            let Some(mmproj) = cfg.mmproj.clone() else {
-                tracing::error!(
-                    %id,
-                    "startup TTS model has no audio projector (--mmproj); serving without it"
-                );
-                continue;
+    // A startup model is not fast: 33 GB of weights have to be read and a
+    // context built before the first token, which is minutes. Loading it before
+    // the listener existed meant nothing answered on the port for that whole
+    // time, and the app — whose health probe is the only thing that says
+    // "connected" — told the user the service was not running while it was, in
+    // fact, still loading. The socket is bound first and the models are loaded
+    // behind it (spawned below, after the bind), so the port answers from the
+    // first second and the load shows up as what it is.
+    let startup_models = args.model.clone();
+    let startup_mmproj = args.mmproj.clone();
+    let startup_draft = args.draft_model.clone();
+    let startup_draft_n_max = args.draft_n_max;
+    let startup_state = state.clone();
+    let startup_base = base.clone();
+    let startup_load = async move {
+        let mut first = true;
+        for (i, model) in startup_models.iter().enumerate() {
+            // Projector and draft file describe *this* model, so they are
+            // resolved per model and never left in the base config: that config
+            // is also where a later load from the library starts from, and the
+            // library's model has its own files to bring.
+            let one = |values: &[PathBuf]| {
+                if values.len() == 1 {
+                    values.first().cloned()
+                } else {
+                    values.get(i).cloned()
+                }
             };
+            let mut cfg = startup_base.clone();
+            cfg.model_path = model.clone().into();
+            cfg.mmproj = one(&startup_mmproj);
+            cfg.draft_model = one(&startup_draft);
+            // `--load-mtp` is daemon-wide, but only a generation model that
+            // actually ships the head may act on it. Without this, auto-loading an
+            // embedding model beside a chat model made every startup model ask for
+            // a head, so the flag had to be dropped for all of them — and MTP
+            // silently disappeared after a restart.
+            if cfg.load_mtp
+                && !(infer_core::model_class_of(std::path::Path::new(model)) == "llm"
+                    && infer_core::has_mtp(std::path::Path::new(model)))
+            {
+                cfg.load_mtp = false;
+                // `--mtp-n-max` also implies the head (`load_mtp || mtp_n_max > 0`),
+                // so clearing only the flag would still ask an embedding model to
+                // draft and fail its load.
+                cfg.mtp_n_max = 0;
+            }
+            cfg.draft_n_max = startup_draft_n_max;
+            // An automatic context is sized here exactly as it is on `/admin/load`.
+            // Zero must not reach llama.cpp: it reads 0 as "the model's own default",
+            // which for a long-context checkpoint means the full 256k KV cache —
+            // most of the card, for a context nobody asked for.
+            if cfg.n_ctx == 0 {
+                if let Ok(hardware) = infer_core::hwprofile::probe() {
+                    let path = std::path::Path::new(model);
+                    cfg.n_ctx = infer_core::fit::auto_ctx_kv(
+                        infer_core::model_class_of(path),
+                        infer_core::fit::train_ctx(path),
+                        infer_core::fit::ModelFootprint::of(path),
+                        &hardware,
+                        cfg.cache_type_k == infer_core::KvCacheType::Q8_0,
+                    );
+                    tracing::info!(n_ctx = cfg.n_ctx, "context sized automatically");
+                }
+            }
+            let path = cfg.model_path.clone();
+            let draft_model = cfg
+                .draft_model
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string());
+            let mmproj = cfg.mmproj.as_ref().map(|p| p.to_string_lossy().to_string());
+            let id = Path::new(model)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("model")
+                .to_string();
+            let n_gpu_layers = cfg.n_gpu_layers;
+            let n_ctx = cfg.n_ctx;
+            let load_mtp = cfg.load_mtp;
+            // Kept so this model can be reloaded after the idle reaper frees it.
+            let config = cfg.clone();
+
+            // Speech models do not go through `Engine::load`: their output is audio,
+            // and llama.cpp serves them from the `llama-tts` sidecar. Register the
+            // pairing now so `/v1/audio/speech` works from the first request.
+            if infer_core::model_class_of(Path::new(model)) == "tts" {
+                let Some(mmproj) = cfg.mmproj.clone() else {
+                    tracing::error!(
+                        %id,
+                        "startup TTS model has no audio projector (--mmproj); serving without it"
+                    );
+                    continue;
+                };
+                let now = Instant::now();
+                let worker_weights = path.clone();
+                let worker_mmproj = mmproj.clone();
+                let worker_cfg = config.clone();
+                let mut guard = startup_state.inner.lock().await;
+                guard.tts.insert(
+                    id.clone(),
+                    TtsModel {
+                        id: id.clone(),
+                        path,
+                        mmproj,
+                        config,
+                        n_gpu_layers,
+                        loaded_at: now,
+                        last_used: now,
+                    },
+                );
+                drop(guard);
+                // Start loading in the background; the first speech request waits
+                // for the READY handshake.
+                if let Err(e) = startup_state
+                    .tts_worker
+                    .start(id.clone(), worker_weights, worker_mmproj, &worker_cfg)
+                    .await
+                {
+                    tracing::warn!(%id, error = %e, "startup speech worker failed to start");
+                }
+                tracing::info!(%id, "registered startup speech model");
+                continue;
+            }
+
+            // The file name reaches the log; the full path does not. A log that
+            // lives on disk indefinitely does not need a record of where the user
+            // keeps their models.
+            let draft = draft_model
+                .as_deref()
+                .map(Path::new)
+                .and_then(Path::file_name)
+                .and_then(|n| n.to_str())
+                .unwrap_or("none");
+            tracing::info!(%id, %draft, "loading startup model");
+            // Claimed for the same reason `/admin/load` claims it: the port is
+            // already answering, so the app can see this model is coming up — and
+            // must not start a second copy of it on the same card while it does.
+            let slot = startup_state.begin_load(&id);
+            // A startup model is a convenience, not a requirement: the file may have
+            // been moved since it was configured, and a daemon that exits on that
+            // leaves the UI unable to load anything else. Log it and keep serving —
+            // the library can still load whatever is actually on disk.
+            let engine = match tokio::task::spawn_blocking(move || {
+                Engine::load(cfg, |ev| tracing::info!(?ev, "load"))
+            })
+            .await
+            {
+                Ok(Ok(engine)) => engine,
+                Ok(Err(e)) => {
+                    tracing::error!(%id, error = %e, "startup model failed to load; serving without it");
+                    continue;
+                }
+                Err(e) => {
+                    tracing::error!(%id, error = %e, "startup model load task failed; serving without it");
+                    continue;
+                }
+            };
+
+            let info = engine.info().clone();
+            let mut guard = startup_state.inner.lock().await;
             let now = Instant::now();
-            let worker_weights = path.clone();
-            let worker_mmproj = mmproj.clone();
-            let worker_cfg = config.clone();
-            let mut guard = state.inner.lock().await;
-            guard.tts.insert(
+            guard.models.insert(
                 id.clone(),
-                TtsModel {
+                Loaded {
                     id: id.clone(),
                     path,
-                    mmproj,
+                    engine,
+                    info,
                     config,
-                    n_gpu_layers,
                     loaded_at: now,
                     last_used: now,
+                    n_gpu_layers,
+                    n_ctx,
+                    load_mtp,
+                    mmproj,
+                    draft_model,
+                    thinking: None,
+                    loras: Vec::new(),
+                    in_flight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    stats: std::sync::Arc::new(std::sync::Mutex::new(RuntimeStats::default())),
                 },
             );
+            if first {
+                guard.default_model = Some(id);
+                first = false;
+            }
             drop(guard);
-            // Start loading in the background; the first speech request waits
-            // for the READY handshake.
-            if let Err(e) = state
-                .tts_worker
-                .start(id.clone(), worker_weights, worker_mmproj, &worker_cfg)
-                .await
-            {
-                tracing::warn!(%id, error = %e, "startup speech worker failed to start");
-            }
-            tracing::info!(%id, "registered startup speech model");
-            continue;
+            drop(slot);
         }
-
-        // The file name reaches the log; the full path does not. A log that
-        // lives on disk indefinitely does not need a record of where the user
-        // keeps their models.
-        let draft = draft_model
-            .as_deref()
-            .map(Path::new)
-            .and_then(Path::file_name)
-            .and_then(|n| n.to_str())
-            .unwrap_or("none");
-        tracing::info!(%id, %draft, "loading startup model");
-        // A startup model is a convenience, not a requirement: the file may have
-        // been moved since it was configured, and a daemon that exits on that
-        // leaves the UI unable to load anything else. Log it and keep serving —
-        // the library can still load whatever is actually on disk.
-        let engine = match tokio::task::spawn_blocking(move || {
-            Engine::load(cfg, |ev| tracing::info!(?ev, "load"))
-        })
-        .await
-        {
-            Ok(Ok(engine)) => engine,
-            Ok(Err(e)) => {
-                tracing::error!(%id, error = %e, "startup model failed to load; serving without it");
-                continue;
-            }
-            Err(e) => {
-                tracing::error!(%id, error = %e, "startup model load task failed; serving without it");
-                continue;
-            }
-        };
-
-        let info = engine.info().clone();
-        let mut guard = state.inner.lock().await;
-        let now = Instant::now();
-        guard.models.insert(
-            id.clone(),
-            Loaded {
-                id: id.clone(),
-                path,
-                engine,
-                info,
-                config,
-                loaded_at: now,
-                last_used: now,
-                n_gpu_layers,
-                n_ctx,
-                load_mtp,
-                mmproj,
-                draft_model,
-                thinking: None,
-                loras: Vec::new(),
-                in_flight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                stats: std::sync::Arc::new(std::sync::Mutex::new(RuntimeStats::default())),
-            },
-        );
-        if first {
-            guard.default_model = Some(id);
-            first = false;
-        }
-    }
+    };
 
     lifecycle::spawn_reaper(state.clone(), Duration::from_secs(5));
 
@@ -547,6 +570,7 @@ async fn main() -> anyhow::Result<()> {
     let addr = format!("{}:{}", args.host, args.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("infer-daemon listening on http://{addr}");
+    tokio::spawn(startup_load);
 
     // Connect info is what lets the token check tell "this machine" from "the
     // network": a loopback peer is exempt unless `--require-token-local` was

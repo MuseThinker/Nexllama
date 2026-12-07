@@ -492,6 +492,9 @@ async fn health(State(state): State<AppState>) -> Response {
         "pid": std::process::id(),
         "models_loaded": guard.ids().len(),
         "models": guard.ids(),
+        // The port answers before a startup model is loaded, so this is what
+        // tells "nothing loaded" apart from "still coming up".
+        "loading": state.loading_now(),
         "default_model": guard.default_model,
         "keep_alive_secs": guard.keep_alive.as_secs(),
     }))
@@ -870,6 +873,34 @@ async fn release_all_except(state: &AppState, keep: &str) -> Vec<Loaded> {
 }
 
 /// Load on a worker thread, naming the model in the log either way.
+/// Wait for a load of `id` that is already running, then report the model it
+/// produced.
+///
+/// Polling rather than a notification: the wait is minutes, the check is set
+/// membership, and a missed wake-up would be a request that hangs forever.
+/// `None` means the other load ended without leaving the model resident — a
+/// failure the caller then gets to retry, with its own error to report.
+async fn await_loaded(state: &AppState, id: &str) -> Option<Json<serde_json::Value>> {
+    // A load that has not finished in half an hour is not going to: report it
+    // to this caller rather than holding the request open indefinitely.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1800);
+    while state.is_loading(id) {
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let guard = state.inner.lock().await;
+    let loaded = guard.models.get(id)?;
+    Some(Json(json!({
+        "status": "ok",
+        "id": loaded.id,
+        "info": loaded.info,
+        "notes": ["a load of this model was already running; this is the copy it produced"],
+        "fit": serde_json::Value::Null,
+    })))
+}
+
 async fn spawn_engine(cfg: LoadConfig, log_id: &str) -> Result<infer_core::Engine, InferError> {
     let log_id = log_id.to_string();
     let load_id = log_id.clone();
@@ -1431,6 +1462,22 @@ async fn load(
         req.model = first.display().to_string();
     }
     let id = model_id(&req);
+    // A load already running for this checkpoint — a startup model the daemon
+    // is bringing up behind its listener, or a second click on the same row —
+    // owns the card until it finishes. Waiting for it is the only answer that
+    // does not need a second set of weights in video memory: this returns the
+    // copy that load produces, once it is up.
+    if state.is_loading(&id) {
+        if let Some(loaded) = await_loaded(&state, &id).await {
+            return Ok(loaded);
+        }
+    }
+    let Some(_load_slot) = state.begin_load(&id) else {
+        return Err(ApiError::BadRequest(format!(
+            "\"{id}\" is already being loaded; the model appears in the library when that \
+             finishes, and loading it a second time would need a second copy on the card"
+        )));
+    };
     // A running sweep holds this checkpoint's weights on the GPU. Loading the
     // same file again would not contend for a lock — it would contend for
     // VRAM, and lose. Wait for the report instead; it is minutes away.

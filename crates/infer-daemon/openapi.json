@@ -46,6 +46,11 @@
           "status": { "type": "string" },
           "models_loaded": { "type": "integer" },
           "models": { "type": "array", "items": { "type": "string" } },
+          "loading": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Ids whose weights are being read right now. The port answers before a startup model has finished loading, so an empty model list with a non-empty `loading` means 'still coming up', not 'nothing loaded'."
+          },
           "default_model": { "type": ["string", "null"] },
           "keep_alive_secs": { "type": "integer" }
         }
