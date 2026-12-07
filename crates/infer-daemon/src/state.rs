@@ -332,6 +332,14 @@ pub struct AppState {
     /// `inner` so the set can be read without the model lock, and released from
     /// a `Drop` so a failed or cancelled load cannot leave it stuck.
     pub loading: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// One load at a time.
+    ///
+    /// Two loads for different checkpoints — a startup model the daemon is
+    /// bringing up, and a click on another row — both fit-check against the same
+    /// free memory and both proceed, which puts 55 GB of weights on a 48 GB card
+    /// and kills the process inside CUDA. Loads are minutes long and a machine
+    /// has one card, so serialising them costs nothing and removes the race.
+    pub load_lock: Arc<tokio::sync::Mutex<()>>,
     /// Configured cloud providers, with their keys. Independent of `inner` so a
     /// request that routes to a cloud provider never contends with (or holds)
     /// the model lock while its upstream call is in flight.
@@ -412,6 +420,7 @@ impl AppState {
             server: Arc::new(tokio::sync::Mutex::new(None)),
             require_token_local: false,
             loading: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            load_lock: Arc::new(tokio::sync::Mutex::new(())),
             inner: Arc::new(Mutex::new(DaemonState {
                 models: HashMap::new(),
                 tts: HashMap::new(),

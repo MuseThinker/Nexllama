@@ -1534,6 +1534,12 @@ async fn load(
              finishes, and loading it a second time would need a second copy on the card"
         )));
     };
+    // Two different checkpoints must not come up at once: each sizes itself
+    // against the same free memory, and together they do not fit (this is the
+    // startup model racing a click on another row). Serialised, the second one
+    // sees the first's memory already gone.
+    let load_lock = state.load_lock.clone();
+    let _one_load_at_a_time = load_lock.lock().await;
     // A running sweep holds this checkpoint's weights on the GPU. Loading the
     // same file again would not contend for a lock — it would contend for
     // VRAM, and lose. Wait for the report instead; it is minutes away.
