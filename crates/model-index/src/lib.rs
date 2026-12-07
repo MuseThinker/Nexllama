@@ -52,12 +52,31 @@ pub fn draft_kind_label(filename: &str) -> &'static str {
 
 /// Whether a directory name marks it as a drafter's folder.
 ///
-/// A HuggingFace download of an MTP head (or an EAGLE / DFlash checkpoint)
-/// usually lands in its own folder named after what it is — `MTP/` — sitting
-/// beside the weights it drafts for. That folder belongs to the model next to
-/// it, not to a model of its own.
+/// Only the short names a drafter is actually stored under count — `MTP/`,
+/// `EAGLE/`, `DFlash/`. A *model* repository can be called `…-MTP-GGUF` because
+/// it ships an MTP head beside its weights, and matching that made every file in
+/// the folder a draft: the weights lost their place as the model, and the
+/// projector beside them surfaced as a model of its own.
 pub fn is_drafter_dir(name: &str) -> bool {
-    role_of(name) == "draft"
+    let n = name.trim().to_ascii_lowercase();
+    const KEYS: [&str; 7] = [
+        "mtp", "nextn", "eagle", "dflash", "draft", "drafter", "spec",
+    ];
+    for key in KEYS {
+        if n == key {
+            return true;
+        }
+        // A versioned container name — `DFlash2`, `EAGLE-3`, `draft-v2` — counts
+        // as the same thing. It has to *start* with the name, so a model
+        // repository that merely mentions the head it ships (`…-MTP-GGUF`) does
+        // not qualify.
+        if let Some(rest) = n.strip_prefix(key) {
+            if !rest.is_empty() && rest.chars().all(|c| !c.is_ascii_alphabetic() || c == 'v') {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The row's name is what a file is called without its extension.
@@ -336,7 +355,13 @@ pub fn scan(dir: &Path) -> Result<Vec<serde_json::Value>, String> {
             // second thing to "load".
             if is_drafter_dir(&name) {
                 for mut f in files {
-                    f["role"] = serde_json::json!("draft");
+                    // The drafter's own checkpoint is a "main" file in its own
+                    // folder; anything else in there keeps its role, so a
+                    // projector that was downloaded next to the head is still a
+                    // projector and not a second drafter.
+                    if f["role"] == "main" {
+                        f["role"] = serde_json::json!("draft");
+                    }
                     loose.push(f);
                 }
             } else {
@@ -547,6 +572,48 @@ mod tests {
                 .as_str()
                 .and_then(|p| p.rsplit(['/', '\\']).next()),
             Some("mtp-head.gguf")
+        );
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A repository named for the head it ships is still a model: unsloth's
+    /// `…-MTP-GGUF` holds the weights, and the projector beside them belongs to
+    /// that model. Matching "mtp" anywhere in the folder name turned every file
+    /// in it into a drafter and surfaced the projector as a model of its own.
+    #[test]
+    fn a_model_repository_named_for_its_head_is_not_a_drafter_folder() {
+        assert!(!is_drafter_dir("unslothQwen3.6-35B-A3B-MTP-GGUF"));
+        assert!(!is_drafter_dir("Qwen4-35B-A3B-MTP"));
+        assert!(!is_drafter_dir("ggml-orgQwen4-35B-A3B-GGUF"));
+        assert!(is_drafter_dir("MTP"));
+        assert!(is_drafter_dir("mtp"));
+        assert!(is_drafter_dir(" MTP "));
+        assert!(is_drafter_dir("EAGLE"));
+        assert!(is_drafter_dir("DFlash"));
+    }
+
+    #[test]
+    fn a_projector_beside_the_weights_in_an_mtp_repo_folder_is_attached() {
+        let root = std::env::temp_dir().join(format!("nexllama-mtp-{}", std::process::id()));
+        let dir = root.join("unslothQwen3.6-35B-A3B-MTP-GGUF");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"), b"not a gguf").unwrap();
+        std::fs::write(dir.join("mmproj-F16.gguf"), b"not a gguf").unwrap();
+
+        let rows = scan(&root).unwrap();
+        assert_eq!(rows.len(), 1, "one model, listed once");
+        assert_eq!(
+            rows[0]["projector"]
+                .as_str()
+                .and_then(|p| p.rsplit(['/', '\\']).next()),
+            Some("mmproj-F16.gguf")
+        );
+        assert_eq!(
+            rows[0]["main"]
+                .as_str()
+                .and_then(|p| p.rsplit(['/', '\\']).next()),
+            Some("Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf")
         );
 
         std::fs::remove_dir_all(&root).ok();
