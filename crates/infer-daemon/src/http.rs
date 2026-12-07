@@ -1738,13 +1738,6 @@ async fn load(
             projector.display()
         ));
     }
-    if load_mtp {
-        notes.push(
-            "the model's bundled MTP head is loaded; turn on speculative decoding per \
-             request to draft with it"
-                .into(),
-        );
-    }
 
     // Prefix reuse is opt-in per load, and off unless asked for. The budget is
     // in MiB because what a remembered prompt costs is its serialised KV state,
@@ -2106,6 +2099,12 @@ async fn load(
         notes.push(
             "a draft model is loaded; turn on speculative decoding per request to have it \
              draft"
+                .into(),
+        );
+    } else if load_mtp {
+        notes.push(
+            "the model's bundled MTP head is loaded; turn on speculative decoding per \
+             request to draft with it"
                 .into(),
         );
     }
