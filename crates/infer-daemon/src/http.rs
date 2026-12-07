@@ -940,6 +940,24 @@ async fn load_failure_context(path: &std::path::Path, state: &AppState) -> Strin
     if facts.is_empty() {
         return String::new();
     }
+
+    // Twice the file size free means room is not the problem. llama.cpp returns
+    // the same null result for "this build does not know the architecture" and
+    // for a damaged file, so blaming memory there sends people to the wrong
+    // knob — which is exactly what happened to a Qwen4 checkpoint on a 48 GB
+    // card.
+    let file_mb = std::fs::metadata(path)
+        .map(|m| m.len() / (1024 * 1024))
+        .unwrap_or(0);
+    let headroom = gpu_free.saturating_add(ram_free);
+    if file_mb > 0 && headroom > file_mb.saturating_mul(2) {
+        return format!(
+            " — {}. There is room for it, so this is not a memory failure: the engine \
+             rejected the model itself, which is usually an architecture this build does \
+             not know, or a damaged file. The daemon log has llama.cpp's reason.",
+            facts.join("; ")
+        );
+    }
     format!(
         " — {}. Offload fewer layers, use a smaller quantisation, or unload a model first.",
         facts.join("; ")

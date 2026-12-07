@@ -30,7 +30,8 @@ function Find-VsInstall {
 }
 
 $vs = Find-VsInstall
-$vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"$ninja = Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
+$vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
+$ninja = Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
 # Honour a caller-provided LLVM selected for bindgen; fall back to the usual
 # standalone install. Some machines only have a libclang.dll without clang.exe.
 $llvm = $env:LIBCLANG_PATH

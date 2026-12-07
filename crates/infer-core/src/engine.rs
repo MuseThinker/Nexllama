@@ -1661,9 +1661,16 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
     // to decode is what turned a load of a 0.6 GB embedding model into an
     // assertion failure that took the whole process with it, which the caller
     // saw as the service disappearing rather than as a bad warmup.
-    if class == gguf_probe::ModelClass::Llm {
+    //
+    // CPU only is skipped: there is no graph to capture, so the warmup is just a
+    // prefill of `n_batch` tokens — for a 14B model that is minutes of nothing
+    // before the first reply. On a GPU the shape still matters, but 256 tokens
+    // reserve the same buffers as 2048 without paying for the longer prefill.
+    let on_gpu = cfg.n_gpu_layers > 0;
+    if class == gguf_probe::ModelClass::Llm && on_gpu {
         let _ = ready.send(LoadEvent::Phase("warming up".into()));
-        if let Err(e) = warmup_context(&mut ctx, &model, cfg.n_batch.max(1) as usize) {
+        let warm_tokens = (cfg.n_batch.max(1) as usize).min(256);
+        if let Err(e) = warmup_context(&mut ctx, &model, warm_tokens) {
             tracing::warn!("warmup decode failed, continuing without it: {e}");
         }
     }
@@ -2539,15 +2546,7 @@ fn fill_prompt(
 
     let mut n_past = 0i32;
     vision
-        .eval_chunks(
-            ctx,
-            &chunks,
-            0,
-            0,
-            n_batch as i32,
-            true,
-            &mut n_past,
-        )
+        .eval_chunks(ctx, &chunks, 0, 0, n_batch as i32, true, &mut n_past)
         .map_err(|e| InferError::Vision(format!("encode image: {e}")))?;
 
     if n_past as usize >= n_ctx {

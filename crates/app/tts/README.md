@@ -1,7 +1,7 @@
 # llama-tts sidecar
 
 `llama-tts.exe` is llama.cpp's text-to-speech frontend, built from the same
-llama.cpp revision as the DLLs in each backend (`6fbe4b2`, build 25). It is a
+llama.cpp revision as the DLLs in each backend (v1.1.1, build b12977). It is a
 thin executable over `llama.dll`, `llama-common.dll` and `mtmd.dll`, so it adds
 about 50 KB to a backend rather than a second runtime.
 

@@ -12,8 +12,14 @@ $ErrorActionPreference = "Stop"
 $src = Join-Path $PSScriptRoot '..\crates\app\tts\llama-tts-worker.cpp'
 $outPath = [IO.Path]::GetFullPath($Out)
 
+$objDir = Join-Path $env:TEMP 'tts-worker'
+New-Item -ItemType Directory -Force -Path $objDir | Out-Null
+
 $args = @(
     '/nologo', '/MD', '/Brepro', '/W0', '/utf-8', '/O2', '/DNDEBUG', '/std:c++17', '/EHsc',
+    # cl writes the object file next to its working directory unless told
+    # otherwise, which used to leave llama-tts-worker.obj in the repo root.
+    "/Fo$objDir\",
     '/DGGML_BACKEND_SHARED', '/DGGML_SHARED', '/DGGML_USE_CPU', '/DLLAMA_SHARED',
     '/DLLAMA_SUBPROCESS', '/D_CRT_SECURE_NO_WARNINGS',
     "/I$LlamaSource\include", "/I$LlamaSource\ggml\include", "/I$LlamaSource\common",
