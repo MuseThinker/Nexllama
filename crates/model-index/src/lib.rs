@@ -10,7 +10,7 @@
 //! Every row is a `serde_json::Value`: these are shapes the frontend reads, and
 //! renaming a field is an API change rather than a refactor.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The role a file plays in its folder, from its name alone.
 pub fn role_of(filename: &str) -> &'static str {
@@ -63,11 +63,66 @@ pub fn is_drafter_dir(name: &str) -> bool {
 /// The row's name is what a file is called without its extension.
 pub fn stem_of(filename: Option<&str>) -> String {
     let filename = filename.unwrap_or("model");
-    Path::new(filename)
+    let stem = Path::new(filename)
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or(filename)
-        .to_string()
+        .unwrap_or(filename);
+    split_stem(stem).to_string()
+}
+
+/// The shard a split GGUF names: `model-00002-of-00003.gguf` -> (2, 3).
+///
+/// llama.cpp splits a checkpoint whose tensors do not fit in one file. Only the
+/// first shard carries the metadata, and the loader opens the rest itself; a
+/// later shard is a fragment, not a model.
+pub fn shard_of(filename: &str) -> Option<(u32, u32)> {
+    let stem = Path::new(filename).file_stem()?.to_str()?;
+    let (head, tail) = stem.rsplit_once("-of-")?;
+    let index = head.rsplit_once('-')?.1.parse::<u32>().ok()?;
+    let total = tail.parse::<u32>().ok()?;
+    if index == 0 || total == 0 || index > total {
+        return None;
+    }
+    Some((index, total))
+}
+
+/// True for a shard that is not the first: never listed as its own model.
+pub fn is_later_shard(filename: &str) -> bool {
+    matches!(shard_of(filename), Some((n, _)) if n > 1)
+}
+
+/// A split model's name without its `-00001-of-00003` suffix.
+pub fn split_stem(stem: &str) -> &str {
+    let Some((head, tail)) = stem.rsplit_once("-of-") else {
+        return stem;
+    };
+    if !tail.chars().all(|c| c.is_ascii_digit()) {
+        return stem;
+    }
+    match head.rsplit_once('-') {
+        Some((prefix, index)) if index.len() == 5 && index.chars().all(|c| c.is_ascii_digit()) => {
+            prefix
+        }
+        _ => stem,
+    }
+}
+
+/// The first shard of a split model, when `path` names a later one.
+///
+/// Loading a later shard can only fail, and llama.cpp's first complaint about it
+/// ("device memory query failed") names the wrong problem, so callers redirect
+/// here before measuring or loading.
+pub fn first_shard(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    let (index, total) = shard_of(name)?;
+    if index == 1 {
+        return None;
+    }
+    let stem = path.file_stem()?.to_str()?;
+    let (head, _) = stem.rsplit_once("-of-")?;
+    let prefix = head.rsplit_once('-')?.0;
+    let candidate = path.with_file_name(format!("{prefix}-00001-of-{total:05}.gguf"));
+    candidate.is_file().then_some(candidate)
 }
 
 /// Sorting by filename rather than by whatever `read_dir` felt like, so the
@@ -118,6 +173,12 @@ pub fn collect_gguf_files(dir: &Path, base: &Path, out: &mut Vec<serde_json::Val
         }
         let rel = path.strip_prefix(base).unwrap_or(&path);
         let filename = rel.to_string_lossy().to_string();
+        // A split model is one model. Only the first shard carries the metadata
+        // and llama.cpp opens the rest itself, so listing the others offers a
+        // load that can only fail.
+        if is_later_shard(&filename) {
+            continue;
+        }
         let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
         out.push(serde_json::json!({
             "filename": filename,
@@ -319,6 +380,38 @@ pub fn scan(dir: &Path) -> Result<Vec<serde_json::Value>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A split checkpoint is one model: the shard suffix is not part of its name,
+    /// the later shards are not models, and any shard resolves to the first one.
+    #[test]
+    fn split_gguf_shards_are_one_model() {
+        assert_eq!(
+            shard_of("Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf"),
+            Some((2, 3))
+        );
+        assert_eq!(
+            shard_of("Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"),
+            Some((1, 3))
+        );
+        assert_eq!(shard_of("model.gguf"), None);
+        // Not a split name: the digits must sit where llama.cpp puts them.
+        assert_eq!(shard_of("model-2-of-3.gguf"), Some((2, 3)));
+        assert_eq!(shard_of("model-00000-of-00003.gguf"), None);
+
+        assert!(is_later_shard("model-00002-of-00003.gguf"));
+        assert!(!is_later_shard("model-00001-of-00003.gguf"));
+        assert!(!is_later_shard("model.gguf"));
+
+        assert_eq!(
+            split_stem("Qwen4-35B-A3B-Q4_K_M-00001-of-00003"),
+            "Qwen4-35B-A3B-Q4_K_M"
+        );
+        assert_eq!(split_stem("Qwen4-35B-A3B-Q4_K_M"), "Qwen4-35B-A3B-Q4_K_M");
+        assert_eq!(
+            stem_of(Some("a/b/Qwen4-Q4-00003-of-00004.gguf")),
+            "Qwen4-Q4"
+        );
+    }
 
     #[test]
     fn drafter_folder_names_are_recognised() {

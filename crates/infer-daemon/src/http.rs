@@ -725,7 +725,9 @@ async fn fit_check(
             "fit needs either `model` (a path) or `size_bytes` (a size)".into(),
         ));
     };
-    let path = std::path::PathBuf::from(model);
+    // A later shard has no metadata to measure; the first one is the checkpoint.
+    let path = model_index::first_shard(std::path::Path::new(&model))
+        .unwrap_or_else(|| std::path::PathBuf::from(&model));
     let n_ctx = req.n_ctx.unwrap_or(0);
     // llama.cpp's fitter loads the checkpoint a second time inside this
     // process, which fails while another model is resident — so an honest
@@ -1391,11 +1393,12 @@ fn model_id(req: &LoadRequest) -> String {
     if let Some(name) = req.name.as_ref().filter(|s| !s.trim().is_empty()) {
         return name.trim().to_string();
     }
-    Path::new(&req.model)
+    let stem = Path::new(&req.model)
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or("model")
-        .to_string()
+        .unwrap_or("model");
+    // `...-00001-of-00003` is the same model as the shards beside it.
+    model_index::split_stem(stem).to_string()
 }
 
 /// Drop the MTP flags a request only inherited.
@@ -1416,8 +1419,17 @@ fn drop_inherited_mtp(cfg: &mut LoadConfig, asked_mtp: bool) {
 
 async fn load(
     State(state): State<AppState>,
-    Json(req): Json<LoadRequest>,
+    Json(mut req): Json<LoadRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    // A later shard of a split model cannot be loaded on its own: only the first
+    // one carries the metadata, and the loader opens the rest itself. Redirect
+    // here so the id, the fit measurement and the load all see one checkpoint.
+    // llama.cpp's first complaint about a later shard names the wrong problem
+    // ("device memory query failed"), which is how a shard mistake turns into a
+    // hunt for a hardware problem.
+    if let Some(first) = model_index::first_shard(Path::new(&req.model)) {
+        req.model = first.display().to_string();
+    }
     let id = model_id(&req);
     // A running sweep holds this checkpoint's weights on the GPU. Loading the
     // same file again would not contend for a lock — it would contend for
