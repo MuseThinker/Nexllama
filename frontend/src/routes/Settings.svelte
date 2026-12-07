@@ -4,6 +4,7 @@ import { invoke, hasTauri, listen } from '../lib/tauri.js';
 import { t, locale } from '../lib/i18n.js';
 import { theme } from '../lib/theme.js';
 import { restartDaemon as daemonRestart } from '../lib/daemonctl.js';
+import { setDaemonPort } from '../lib/api.js';
 import { appVersion, checkAppUpdate, installAppUpdate } from '../lib/appUpdate.js';
 
 const KEY = 'nexllama.settings';
@@ -371,6 +372,7 @@ async function readAutostartState() {
 async function refreshStatus() {
   try {
     if (hasTauri) daemonInfo = await invoke('daemon_status');
+    setDaemonPort(daemonInfo.running ? daemonInfo.port : null);
   } catch (e) {
     error = String(e);
   }

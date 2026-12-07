@@ -34,7 +34,24 @@ function baseUrl() {
   } catch {
     /* private mode, or settings that are not JSON */
   }
-  return `http://127.0.0.1:${port}`;
+  // The port the app says the daemon is on wins over the stored setting: the
+  // setting is what we *ask for* at startup, and a daemon left running from a
+  // previous configuration answers somewhere else. Calling the wrong number
+  // fails as "fetch failed", which reads as "the service is not running" and
+  // sends the search in entirely the wrong direction.
+  return `http://127.0.0.1:${livePort ?? port}`;
+}
+
+/// The port the running daemon reported to the app, when it has.
+let livePort = null;
+
+/// Point the API at the port the daemon is actually serving on.
+///
+/// Called with the `daemon_status` answer, and with `null` once no daemon is
+/// running so the stored setting applies again.
+export function setDaemonPort(port) {
+  const p = Number(port);
+  livePort = Number.isInteger(p) && p > 0 && p < 65536 ? p : null;
 }
 
 /** The token from Settings, if the user configured one. */

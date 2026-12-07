@@ -1,8 +1,8 @@
 <script>
 import { onDestroy, onMount } from 'svelte';
-import { daemon } from './lib/api.js';
+import { daemon, setDaemonPort } from './lib/api.js';
 import { t } from './lib/i18n.js';
-import { hasTauri } from './lib/tauri.js';
+import { invoke, hasTauri } from './lib/tauri.js';
 import { checkAppUpdate, installAppUpdate } from './lib/appUpdate.js';
 import Chat from './routes/Chat.svelte';
 import Models from './routes/Models.svelte';
@@ -79,6 +79,13 @@ $effect(() => {
 
 onMount(() => {
   if (!hasTauri) return;
+  // Where the daemon really is, before the first panel call: the stored setting
+  // is only what the app *asked for* at startup, and a daemon left running from
+  // an earlier configuration answers somewhere else. Asking the app costs one
+  // IPC round trip and turns "fetch failed" into the right address.
+  invoke('daemon_status')
+    .then((info) => setDaemonPort(info?.running ? info.port : null))
+    .catch(() => {});
   const timer = setTimeout(async () => {
     try {
       const found = await checkAppUpdate();

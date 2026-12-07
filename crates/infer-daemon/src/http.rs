@@ -1452,6 +1452,10 @@ async fn load(
     State(state): State<AppState>,
     Json(mut req): Json<LoadRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    // The first line the handler runs. A load that never reaches here leaves a
+    // log that says so — the difference between "the app never got through"
+    // and "the engine refused the model" is otherwise invisible from outside.
+    tracing::info!(model = %req.model, n_ctx = ?req.n_ctx, "load requested");
     // A later shard of a split model cannot be loaded on its own: only the first
     // one carries the metadata, and the loader opens the rest itself. Redirect
     // here so the id, the fit measurement and the load all see one checkpoint.

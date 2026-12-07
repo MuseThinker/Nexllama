@@ -1,6 +1,6 @@
 <script>
 import { onMount, onDestroy } from 'svelte';
-import { daemon } from '../lib/api.js';
+import { daemon, setDaemonPort } from '../lib/api.js';
 import { t } from '../lib/i18n.js';
 import { invoke, listen, hasTauri, pickFolder, openExternal } from '../lib/tauri.js';
 import { CLOUD_CATALOG, catalogById } from '../lib/cloudCatalog.js';
@@ -272,7 +272,12 @@ function describeError(e) {
   // Our own timeout, from `api.js`: whichever call it was, the sentence says how
   // long it waited and that the wait is what failed.
   if (e?.timedOut) return $t('models.requestTimeout', { secs: e.timeoutSecs });
-  if (e instanceof TypeError && String(e).includes('fetch')) return $t('models.daemonDown');
+  if (e instanceof TypeError && String(e).includes('fetch')) {
+    // The address is what separates "nothing is running" from "it is running
+    // somewhere else": the sentence names the port the app expects, and this
+    // names the one it actually tried.
+    return `${$t('models.daemonDown')} (${daemon.base})`;
+  }
   return String(e);
 }
 
@@ -293,6 +298,8 @@ async function refreshDaemon() {
   if (!hasTauri) return;
   try {
     daemonInfo = await invoke('daemon_status');
+    // The daemon's own port, not the stored setting: see `setDaemonPort`.
+    setDaemonPort(daemonInfo.running ? daemonInfo.port : null);
   } catch (e) {
     error = String(e);
   }
@@ -445,6 +452,8 @@ async function loadBundle(b) {
   loadingPath = b.main;
   error = '';
   notice = '';
+  // Who is answering before the load, so a crash can be told from a refusal.
+  const before = await daemon.health().catch(() => null);
   try {
     await ensureDaemon();
     const body = loadBody(b.main);
@@ -472,7 +481,14 @@ async function loadBundle(b) {
     await refresh();
     await persistAutoLoad();
   } catch (e) {
-    error = describeError(e);
+    // A load that dies at the transport layer may have taken the process with
+    // it: a native crash answers nothing at all, and the app brings the daemon
+    // back, so the port answers again by the time the panel looks — a changed
+    // pid is what is left of the crash. "Not connected" there sends the search
+    // at ports and versions instead of at the model.
+    const after = await daemon.health().catch(() => null);
+    const replaced = before?.pid != null && after?.pid !== before.pid;
+    error = replaced ? $t('models.crashedDuringLoad') : describeError(e);
   } finally {
     busy = '';
     loadingPath = '';
