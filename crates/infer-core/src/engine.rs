@@ -1682,8 +1682,17 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
     // prefill of `n_batch` tokens — for a 14B model that is minutes of nothing
     // before the first reply. On a GPU the shape still matters, but 256 tokens
     // reserve the same buffers as 2048 without paying for the longer prefill.
+    //
+    // `qwen4` is skipped too: building its graph for the warmup's 256-token
+    // batch dereferences a null tensor inside `ggml_can_repeat` and takes the
+    // process with it (0xc0000005 at ggml-base+0x33d0, no error to report).
+    // A warmup is an optimisation — skipping it costs the first reply some
+    // CUDA graph capture, which is where it started before this existed.
+    let warmup_is_risky = probed
+        .as_ref()
+        .is_some_and(|p| matches!(p.architecture.as_deref(), Some("qwen4") | Some("qwen4exp")));
     let on_gpu = cfg.n_gpu_layers > 0;
-    if class == gguf_probe::ModelClass::Llm && on_gpu {
+    if class == gguf_probe::ModelClass::Llm && on_gpu && !warmup_is_risky {
         let _ = ready.send(LoadEvent::Phase("warming up".into()));
         let warm_tokens = (cfg.n_batch.max(1) as usize).min(256);
         if let Err(e) = warmup_context(&mut ctx, &model, warm_tokens) {
@@ -1694,7 +1703,10 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
     // first use. One throwaway generation runs the exact path the first real
     // reply will take, so a speculative model warms it too — with its own cache,
     // prefix cache and gate, so the warmup leaves no trace in the real ones.
-    if class == gguf_probe::ModelClass::Llm && (mtp_n_max > 0 || draft_ctx.is_some()) {
+    if class == gguf_probe::ModelClass::Llm
+        && !warmup_is_risky
+        && (mtp_n_max > 0 || draft_ctx.is_some())
+    {
         let mut warm_cache = DraftCache::load(None);
         let warm_drafting = AtomicBool::new(true);
         let mut warm_prefix = PromptCache::disabled();
