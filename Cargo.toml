@@ -39,3 +39,7 @@ bindgen = { path = "vendor/bindgen" }
 # Added `with_tensor_buft_overrides` so the MoE fallback can route the first N
 # layers' expert tensors to the CPU (`-ncmoe` in llama.cpp).
 llama-cpp-4 = { path = "vendor/llama-cpp-4" }
+# The published 0.12.0 pins llama.cpp 1.0.0; the vendored copy carries the
+# same crate with its llama.cpp submodule moved to v1.1.1, which is what
+# knows the qwen4 architecture (and has the faster prefill kernels).
+llama-cpp-sys-4 = { path = "vendor/llama-cpp-sys-4" }

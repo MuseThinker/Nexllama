@@ -53,10 +53,6 @@
 //! # }
 //! ```
 
-// Every `unsafe` block below is justified in a `SAFETY:` comment; keep it that
-// way. See the note on the lint in the workspace `Cargo.toml`.
-#![deny(clippy::undocumented_unsafe_blocks)]
-
 use std::ptr::NonNull;
 
 use llama_cpp_sys_4::{llama_pos, llama_seq_id};
@@ -188,37 +184,6 @@ pub enum LlamaProcessType {
 
 impl From<LlamaProcessType> for llama_cpp_sys_4::llama_process_type {
     fn from(value: LlamaProcessType) -> Self {
-        value as u32 as Self
-    }
-}
-
-/// What a joint decision head (`clef` and friends) reads an entry as.
-///
-/// Mirrors `llama_decision_order`
-/// ([llama.cpp #29831](https://github.com/ggml-org/llama.cpp/pull/29831)). A
-/// run of entries sharing a value is one span, spans are separated by entries
-/// marked [`Self::None`], and an option belongs to the last question before it.
-/// Only decision models read this; everything else leaves it at
-/// [`Self::None`].
-#[allow(clippy::unnecessary_cast)]
-#[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum LlamaDecisionOrder {
-    /// Not read by the decision head. The default.
-    #[default]
-    None = llama_cpp_sys_4::LLAMA_DECISION_ORDER_NONE as u32,
-    /// Text of a question.
-    QuestionNoul = llama_cpp_sys_4::LLAMA_DECISION_ORDER_QUESTION_NOUL as u32,
-    /// Question asking for a choice between the options that follow.
-    QuestionChoice = llama_cpp_sys_4::LLAMA_DECISION_ORDER_QUESTION_CHOICE as u32,
-    /// Question asking for a score.
-    QuestionScore = llama_cpp_sys_4::LLAMA_DECISION_ORDER_QUESTION_SCORE as u32,
-    /// Text of an option belonging to the preceding question.
-    Option = llama_cpp_sys_4::LLAMA_DECISION_ORDER_OPTION as u32,
-}
-
-impl From<LlamaDecisionOrder> for llama_cpp_sys_4::llama_decision_order {
-    fn from(value: LlamaDecisionOrder) -> Self {
         value as u32 as Self
     }
 }
@@ -809,6 +774,87 @@ impl LlamaBatchExt {
         Ok(())
     }
 
+    /// Add an entry whose input is a row of the paired context's layer-input
+    /// device buffer, rather than a token or a host-side embedding.
+    ///
+    /// The rows come from the context paired with
+    /// [`with_ctx_other`](crate::context::params::LlamaContextParams::with_ctx_other),
+    /// which must have a layer-input device buffer — that is what
+    /// [`set_embeddings_layer_inp_device`](crate::context::LlamaContext::set_embeddings_layer_inp_device)
+    /// allocates, and what
+    /// [`supports_embd_row`](crate::context::LlamaContext::supports_embd_row)
+    /// reports on. This is not the buffer
+    /// [`set_state_row`](Self::set_state_row) reads: input rows and state rows
+    /// come from different contexts and different buffers.
+    ///
+    /// Either every entry of a batch is of this kind or none is — upstream
+    /// refuses a mixed batch — and a row entry carries no token id and no
+    /// embedding of its own. Positions are set afterwards with
+    /// [`Self::set_pos`], `n_pos_per_embd` of them, as for any embedding
+    /// entry.
+    ///
+    /// Wraps `llama_batch_ext_add_embd_row`, new in `b12388`.
+    ///
+    /// # Errors
+    ///
+    /// [`BatchExtError::Full`] or [`BatchExtError::InvalidSeqId`].
+    pub fn add_embd_row(
+        &mut self,
+        seq_id: llama_seq_id,
+        row: i32,
+    ) -> Result<BatchEntry, BatchExtError> {
+        // SAFETY: `self.raw` is live and non-null; the call takes only scalars
+        // besides it, and llama.cpp range-checks both.
+        let idx = unsafe {
+            llama_cpp_sys_4::llama_batch_ext_add_embd_row(self.raw.as_ptr(), seq_id, row)
+        };
+        self.finish_add(
+            idx,
+            seq_id,
+            Entry::embedding(),
+            BatchExtError::Full(self.n_batch),
+        )
+    }
+
+    /// Point an entry's *state* at a row of the source context's pre-norm
+    /// device buffer.
+    ///
+    /// The row-based counterpart to
+    /// [`set_state_embedding`](Self::set_state_embedding): the state is read
+    /// from the device buffer of whichever context was given to
+    /// `set_ctx_state_src`, so nothing crosses to host memory. Upstream
+    /// requires that either every entry of a batch has a state row or none
+    /// does.
+    ///
+    /// Unlike [`set_state_embedding`](Self::set_state_embedding), this records
+    /// an index and nothing else, so it succeeds on a context that has no
+    /// state source at all: whether the rows can be read is checked when the
+    /// batch is processed, and shows up as a failing
+    /// [`process`](crate::context::LlamaContext::process).
+    ///
+    /// Wraps `llama_batch_ext_set_embd_state_row`, new in `b12388`.
+    ///
+    /// # Errors
+    ///
+    /// [`BatchExtError::StateAlreadySet`] if the entry already carries state,
+    /// or [`BatchExtError::EmbeddingRejected`] for a negative row — the only
+    /// value llama.cpp rejects here.
+    pub fn set_state_row(&mut self, entry: BatchEntry, row: i32) -> Result<(), BatchExtError> {
+        if self.check_entry(entry)?.has_state {
+            return Err(BatchExtError::StateAlreadySet(entry.0));
+        }
+        // SAFETY: `self.raw` is live, `entry` was validated against this batch
+        // just above, and `row` is a scalar llama.cpp range-checks.
+        let ok = unsafe {
+            llama_cpp_sys_4::llama_batch_ext_set_embd_state_row(self.raw.as_ptr(), entry.0, row)
+        };
+        if !ok {
+            return Err(BatchExtError::EmbeddingRejected);
+        }
+        self.mark(entry, |slot| slot.has_state = true);
+        Ok(())
+    }
+
     /// Enable or disable output for an entry, making its logits and embeddings
     /// readable after processing.
     ///
@@ -836,37 +882,6 @@ impl LlamaBatchExt {
         } else {
             self.initialized_logits.retain(|i| *i != entry.0);
         }
-        Ok(())
-    }
-
-    /// Mark what a joint decision head should read this entry as.
-    ///
-    /// Only decision models (`clef` and friends) look at this; see
-    /// [`LlamaDecisionOrder`].
-    ///
-    /// # Errors
-    ///
-    /// [`BatchExtError::NoSuchEntry`] for a stale handle.
-    pub fn set_decision_order(
-        &mut self,
-        entry: BatchEntry,
-        order: LlamaDecisionOrder,
-    ) -> Result<(), BatchExtError> {
-        self.check_entry(entry)?;
-        // SAFETY: `self.raw` is live, `check_entry` proved `entry.0` exists,
-        // and `order.into()` can only produce one of the `llama_decision_order`
-        // discriminants.
-        let ok = unsafe {
-            llama_cpp_sys_4::llama_batch_ext_set_decision_order(
-                self.raw.as_ptr(),
-                entry.0,
-                order.into(),
-            )
-        };
-        debug_assert!(
-            ok,
-            "set_decision_order rejected an entry that check_entry accepted"
-        );
         Ok(())
     }
 

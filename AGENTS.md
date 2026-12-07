@@ -12,6 +12,12 @@ the root workspace), so app commands run from inside `crates/app`.
 - `crates/model-index`, `crates/gguf-probe` — model metadata helpers
 - `crates/app` — Tauri desktop app (separate workspace; `nexllama-app`)
 - `frontend/` — SvelteKit UI
+- `vendor/` — patched `bindgen` and the `llama-cpp-4` / `llama-cpp-sys-4`
+  crates. The sys crate builds a llama.cpp tree from
+  `vendor/llama-cpp-sys-4/llama.cpp`, which is **not committed** (third-party
+  C/C++, ~190 MB): `scripts/build.ps1` fetches it on the first build, or run
+  `scripts/fetch-llama-cpp.ps1` yourself. The pinned release is v1.1.1 — the
+  first one that knows the `qwen4` architecture.
 
 ## Build, test, lint
 

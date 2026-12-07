@@ -4,6 +4,15 @@ $ErrorActionPreference = "Stop"
 
 $CargoArgs = $args
 
+# The vendored `llama-cpp-sys-4` builds a llama.cpp tree that is deliberately not
+# committed (third-party C/C++, ~190 MB). Fetch it once so a clean clone can
+# build; the script is a no-op when the tree is already there.
+$llamaSrc = Join-Path (Split-Path -Parent $PSScriptRoot) "vendor\llama-cpp-sys-4\llama.cpp"
+if (-not (Test-Path -LiteralPath (Join-Path $llamaSrc "CMakeLists.txt"))) {
+    & (Join-Path $PSScriptRoot "fetch-llama-cpp.ps1")
+    if ($LASTEXITCODE -ne 0) { throw "could not fetch the llama.cpp source" }
+}
+
 function Find-VsInstall {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
     if (Test-Path -LiteralPath $vswhere) {
@@ -21,8 +30,7 @@ function Find-VsInstall {
 }
 
 $vs = Find-VsInstall
-$vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
-$ninja = Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
+$vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"$ninja = Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
 # Honour a caller-provided LLVM selected for bindgen; fall back to the usual
 # standalone install. Some machines only have a libclang.dll without clang.exe.
 $llvm = $env:LIBCLANG_PATH

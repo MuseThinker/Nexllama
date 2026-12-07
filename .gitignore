@@ -27,3 +27,6 @@ crates/app/backends/
 
 # Local planning drafts.
 .codebuddy/
+
+# llama.cpp source fetched by scripts/fetch-llama-cpp.ps1 (third-party C/C++, never committed)
+vendor/llama-cpp-sys-4/llama.cpp/

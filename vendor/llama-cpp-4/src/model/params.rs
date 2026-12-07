@@ -45,6 +45,9 @@ impl LlamaLoadMode {
     /// upstream table was corrupted.
     #[must_use]
     pub fn name(self) -> &'static str {
+        // SAFETY: the argument is a plain enum discriminant and upstream
+        // returns a pointer to a string literal; the null case is asserted
+        // rather than assumed.
         let ptr = unsafe { llama_cpp_sys_4::llama_load_mode_name(self as _) };
         assert!(!ptr.is_null(), "llama_load_mode_name returned null");
         // SAFETY: upstream returns a pointer to a string literal, so `'static`
@@ -329,6 +332,42 @@ impl LlamaModelParams {
         self
     }
 
+    /// Route tensors whose names match one of `patterns` to `buft`.
+    ///
+    /// This is what `llama.cpp`'s `-ot` / `--n-cpu-moe` use to keep selected
+    /// tensors (the routed experts) in host memory while the rest of the model
+    /// stays on the GPU. Patterns are regular expressions matched against the
+    /// GGUF tensor name, e.g. `blk\.0\.ffn_(up|down|gate|gate_up)_(ch|)exps`.
+    ///
+    /// The list is NULL-terminated on the C side. The strings and entries live
+    /// in this struct, so keep it alive until `load_from_file` returns.
+    #[must_use]
+    pub fn with_tensor_buft_overrides(
+        mut self,
+        patterns: &[String],
+        buft: llama_cpp_sys_4::ggml_backend_buffer_type_t,
+    ) -> Self {
+        self.tensor_buft_override_patterns = patterns
+            .iter()
+            .map(|p| CString::new(p.as_str()).expect("tensor pattern contains a NUL byte"))
+            .collect();
+        self.tensor_buft_overrides = self
+            .tensor_buft_override_patterns
+            .iter()
+            .map(|p| llama_cpp_sys_4::llama_model_tensor_buft_override {
+                pattern: p.as_ptr(),
+                buft,
+            })
+            .collect();
+        self.tensor_buft_overrides
+            .push(llama_cpp_sys_4::llama_model_tensor_buft_override {
+                pattern: std::ptr::null(),
+                buft: std::ptr::null_mut(),
+            });
+        self.params.tensor_buft_overrides = self.tensor_buft_overrides.as_ptr();
+        self
+    }
+
     /// Sets whether arch-marked tensors are read on demand.
     ///
     /// Reach for [`LlamaLazyMode::On`] when a Gemma-4 or `Qwen4Exp` model's marked
@@ -378,42 +417,6 @@ impl LlamaModelParams {
         self.params.load_mode = load_mode as llama_cpp_sys_4::llama_load_mode;
         self
     }
-
-    /// Route tensors whose names match one of `patterns` to `buft`.
-    ///
-    /// This is what `llama.cpp`'s `-ot` / `--n-cpu-moe` use to keep selected
-    /// tensors (the routed experts) in host memory while the rest of the model
-    /// stays on the GPU. Patterns are regular expressions matched against the
-    /// GGUF tensor name, e.g. `blk\.0\.ffn_(up|down|gate|gate_up)_(ch|)exps`.
-    ///
-    /// The list is NULL-terminated on the C side. The strings and entries live
-    /// in this struct, so keep it alive until `load_from_file` returns.
-    #[must_use]
-    pub fn with_tensor_buft_overrides(
-        mut self,
-        patterns: &[String],
-        buft: llama_cpp_sys_4::ggml_backend_buffer_type_t,
-    ) -> Self {
-        self.tensor_buft_override_patterns = patterns
-            .iter()
-            .map(|p| CString::new(p.as_str()).expect("tensor pattern contains a NUL byte"))
-            .collect();
-        self.tensor_buft_overrides = self
-            .tensor_buft_override_patterns
-            .iter()
-            .map(|p| llama_cpp_sys_4::llama_model_tensor_buft_override {
-                pattern: p.as_ptr(),
-                buft,
-            })
-            .collect();
-        self.tensor_buft_overrides
-            .push(llama_cpp_sys_4::llama_model_tensor_buft_override {
-                pattern: std::ptr::null(),
-                buft: std::ptr::null_mut(),
-            });
-        self.params.tensor_buft_overrides = self.tensor_buft_overrides.as_ptr();
-        self
-    }
 }
 
 /// Default parameters for `LlamaModel`. (as defined in llama.cpp by `llama_model_default_params`)
@@ -428,6 +431,8 @@ impl LlamaModelParams {
 /// ```
 impl Default for LlamaModelParams {
     fn default() -> Self {
+        // SAFETY: no pointer is involved; llama.cpp returns a fully
+        // initialised params struct by value.
         let default_params = unsafe { llama_cpp_sys_4::llama_model_default_params() };
         LlamaModelParams {
             params: default_params,

@@ -1,0 +1,99 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index b40eb5535..e09201e4d 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -214,7 +214,7 @@ struct common_speculative_impl {
+ 
+     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
+     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
+-    virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
++    virtual bool set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) { return false; }
+ };
+ 
+ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+@@ -960,15 +960,17 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+         return true;
+     }
+ 
+-    void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
++    bool set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
+         if (!need_boundary_stash()) {
+-            return;
++            // Nothing is stashed for this configuration, so there is nothing to
++            // restore — that is a success, not a failure.
++            return true;
+         }
+         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+-            return;
++            return false;
+         }
+         if (data.size() != sizeof(llama_pos) + (size_t) n_embd_dec * sizeof(float)) {
+-            return;
++            return false;
+         }
+ 
+         llama_pos pos = -1;
+@@ -977,6 +979,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+         pending_pos_last[seq_id] = pos;
+         pending_g_last[seq_id].resize(n_embd_dec);
+         std::memcpy(pending_g_last[seq_id].data(), data.data() + sizeof(llama_pos), (size_t) n_embd_dec * sizeof(float));
++        return true;
+     }
+ };
+ 
+@@ -2309,16 +2312,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         return true;
+     }
+ 
+-    void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
++    bool set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
+         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+-            return;
++            return false;
+         }
+ 
+         const size_t row_bytes = (size_t) n_embd * sizeof(float);
+         if (data.size() != row_bytes) {
+-            return;
++            return false;
+         }
+         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
++        return true;
+     }
+ };
+ 
+@@ -3570,14 +3574,18 @@ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id
+     return false;
+ }
+ 
+-void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data) {
++bool common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data) {
+     if (spec == nullptr) {
+-        return;
++        return false;
+     }
+ 
++    // Report failure if any implementation rejects the state, so a caller can
++    // roll back instead of continuing with a partially-restored speculator.
++    bool ok = true;
+     for (auto & impl : spec->impls) {
+-        impl->set_state(seq_id, data);
++        ok = impl->set_state(seq_id, data) && ok;
+     }
++    return ok;
+ }
+ 
+ void common_speculative_print_stats(const common_speculative * spec) {
+diff --git a/common/speculative.h b/common/speculative.h
+index 949114f35..a4a7c8869 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -97,7 +97,7 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t
+ 
+ // (optional) get/set internal state
+ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
+-void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
++bool common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
+ 
+ // print statistics about the speculative decoding
+ void common_speculative_print_stats(const common_speculative * spec);

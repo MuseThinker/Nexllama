@@ -1399,7 +1399,6 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
             }
         }
     }
-    ctx.set_warmup(false);
 
     // MTP drafts with a second context over the same weights, so it is built
     // here rather than per request: it costs a second KV cache, and rebuilding
@@ -1441,10 +1440,7 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
             .with_n_seq_max(1);
         draft_params = draft_params.with_n_ctx(NonZeroU32::new(cfg.n_ctx));
         match model.new_context(backend, draft_params) {
-            Ok(mut c) => {
-                c.set_warmup(false);
-                Some(c)
-            }
+            Ok(c) => Some(c),
             Err(e) => {
                 let _ = ready.send(LoadEvent::Error(format!("MTP draft context: {e:?}")));
                 return;
@@ -1522,20 +1518,22 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
             } else {
                 0
             };
-            let mut params = build_ctx(None)
-                .with_n_ctx(NonZeroU32::new(cfg.n_ctx))
-                .with_n_rs_seq(draft_rs)
-                .with_ctx_other(&ctx);
+            // SAFETY: the draft context borrows the parent's buffers, so the
+            // parent must outlive it. Both live in this engine and the draft is
+            // dropped first.
+            let mut params = unsafe {
+                build_ctx(None)
+                    .with_n_ctx(NonZeroU32::new(cfg.n_ctx))
+                    .with_n_rs_seq(draft_rs)
+                    .with_ctx_other(&ctx)
+            };
             if draft_kind == Some(DraftKind::Mtp) {
                 params = params
                     .with_ctx_type(LlamaContextType::Mtp)
                     .with_n_seq_max(1);
             }
             match dm.new_context(backend, params) {
-                Ok(mut c) => {
-                    c.set_warmup(false);
-                    Some(c)
-                }
+                Ok(c) => Some(c),
                 Err(e) => {
                     tracing::warn!(error = ?e, "draft context failed; loading without a drafter");
                     draft_error = Some(format!(
@@ -1622,7 +1620,7 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
     // is optional: without one the model cannot see images or hear audio.
     // A pure ASR bundle ships an audio-only projector, so both capabilities are
     // accepted; which one is present is reported to the caller.
-    let (vision, supports_audio) = match &cfg.mmproj {
+    let (mut vision, supports_audio) = match &cfg.mmproj {
         Some(path) => {
             let params = MtmdContextParams::default()
                 .with_flash_attn_type(match cfg.flash_attn {
@@ -1691,7 +1689,7 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
         if let Err(e) = run_generate(
             &model,
             &mut ctx,
-            &vision,
+            &mut vision,
             templates.as_ref(),
             &msgs,
             &params,
@@ -1773,7 +1771,7 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
                 } else if let Err(e) = run_generate(
                     &model,
                     &mut ctx,
-                    &vision,
+                    &mut vision,
                     templates.as_ref(),
                     &msgs,
                     &params,
@@ -2075,7 +2073,7 @@ fn trim_messages_to_ctx(
 fn run_generate<'m, 'd>(
     model: &LlamaModel,
     ctx: &mut LlamaContext<'m>,
-    vision: &Option<MtmdContext>,
+    vision: &mut Option<MtmdContext>,
     templates: Option<&ChatTemplates>,
     msgs: &[ChatMsg],
     params: &SamplerParams,
@@ -2469,7 +2467,7 @@ fn warmup_context(ctx: &mut LlamaContext, model: &LlamaModel, n_batch: usize) ->
 fn fill_prompt(
     model: &LlamaModel,
     ctx: &mut LlamaContext,
-    vision: &Option<MtmdContext>,
+    vision: &mut Option<MtmdContext>,
     templates: Option<&ChatTemplates>,
     params: &SamplerParams,
     msgs: &[ChatMsg],
@@ -2480,7 +2478,7 @@ fn fill_prompt(
     let images: usize = msgs.iter().map(ChatMsg::image_count).sum();
     let audio: usize = msgs.iter().map(ChatMsg::audio_count).sum();
     let media = images + audio;
-    let Some(vision) = vision.as_ref().filter(|_| media > 0) else {
+    let Some(vision) = vision.as_mut().filter(|_| media > 0) else {
         if media > 0 {
             return Err(InferError::MediaUnavailable { media });
         }
@@ -2542,7 +2540,7 @@ fn fill_prompt(
     let mut n_past = 0i32;
     vision
         .eval_chunks(
-            ctx.as_ptr(),
+            ctx,
             &chunks,
             0,
             0,
