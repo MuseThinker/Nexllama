@@ -12,7 +12,7 @@ pub use engine::{
     FlashAttn, KvCacheType, LoadConfig, LoadEvent, LoadMode, LoraAdapter, RerankResult,
 };
 pub use error::{InferError, Result};
-pub use fit::{FitReport, ModelFootprint};
+pub use fit::{checkpoint_bytes, FitReport, ModelFootprint};
 pub use hwprofile::{GpuInfo, HardwareProfile};
 pub use sampler::{SamplerParams, MAX_DRAFT, MAX_NGRAM, MAX_TOKENS};
 pub use types::{ChatMsg, GenStats};

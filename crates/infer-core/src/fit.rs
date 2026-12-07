@@ -120,9 +120,7 @@ impl ModelFootprint {
     /// KV figure unknown, which makes the answer narrower, not wrong — the caller
     /// then falls back to the device ladder it used before.
     pub fn of(path: &Path) -> Self {
-        let weights_mb = std::fs::metadata(path)
-            .map(|m| mb(m.len() as usize))
-            .unwrap_or(0);
+        let weights_mb = mb(checkpoint_bytes(path) as usize);
         let kv_bytes_per_token = gguf_probe::probe(path)
             .ok()
             .and_then(|p| p.kv_bytes_per_token());
@@ -131,6 +129,37 @@ impl ModelFootprint {
             kv_bytes_per_token,
         }
     }
+}
+
+/// Bytes a checkpoint occupies on disk, counting every shard of a split one.
+///
+/// `metadata()` on the first shard of a 35B model reports 10 MB: the weights are
+/// in the neighbouring shards, and an automatic context sized from one file is
+/// granted a context the card cannot hold — which is how a 33 GB model on a
+/// 48 GB card came to be handed 131k tokens of KV.
+pub fn checkpoint_bytes(path: &Path) -> u64 {
+    let single = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return single;
+    };
+    // `model-00001-of-00003.gguf` → `model`, the part every shard shares.
+    let base = name.split("-0000").next().unwrap_or(name);
+    if base == name {
+        return single;
+    }
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let file = entry.file_name().to_string_lossy().to_string();
+            if file.to_ascii_lowercase().ends_with(".gguf")
+                && file.starts_with(base)
+                && file.contains("-of-")
+            {
+                total += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+    }
+    total.max(single)
 }
 
 /// A report for a size with no local file yet.

@@ -873,36 +873,6 @@ async fn release_all_except(state: &AppState, keep: &str) -> Vec<Loaded> {
 }
 
 /// Load on a worker thread, naming the model in the log either way.
-/// Bytes a checkpoint occupies on disk, counting every shard of a split one.
-///
-/// `metadata()` on the first shard of a 35B model reports 10 MB: the weights are
-/// in the other shards, and a fit check that reads one file believes it has
-/// 30 GB of headroom it does not have.
-fn checkpoint_bytes(path: &std::path::Path) -> u64 {
-    let single = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
-        return single;
-    };
-    // `model-00001-of-00003.gguf` → `model`, the part every shard shares.
-    let base = name.split("-0000").next().unwrap_or(name);
-    if base == name {
-        return single;
-    }
-    let mut total = 0u64;
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let file = entry.file_name().to_string_lossy().to_string();
-            if file.to_ascii_lowercase().ends_with(".gguf")
-                && file.starts_with(base)
-                && file.contains("-of-")
-            {
-                total += entry.metadata().map(|m| m.len()).unwrap_or(0);
-            }
-        }
-    }
-    total.max(single)
-}
-
 /// Release resident models when the next one cannot fit beside them.
 ///
 /// Returns the note to show when something had to be released. Nothing is done
@@ -919,7 +889,7 @@ async fn free_the_card_for(
     if free_mb == 0 {
         return None;
     }
-    let weights_mb = checkpoint_bytes(path) / (1024 * 1024);
+    let weights_mb = infer_core::checkpoint_bytes(path) / (1024 * 1024);
     let kv_mb = infer_core::kv_bytes_per_token(path)
         .unwrap_or(0)
         .saturating_mul(u64::from(n_ctx))
