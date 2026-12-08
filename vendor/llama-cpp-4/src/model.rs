@@ -1054,8 +1054,13 @@ impl LlamaModel {
             };
             match size {
                 0 => {
+                    // llama.cpp answers 0 for a token with no text of its own —
+                    // control and unknown tokens, suppressed unless `special` was
+                    // asked for. That is an empty piece, not a failure: treating
+                    // it as one made a reply fail mid-stream the moment the model
+                    // produced such a token (a 248k vocabulary has plenty).
                     buffer.clear();
-                    return Err(TokenToStringError::UnknownTokenType);
+                    return Ok(());
                 }
                 needed if needed.is_negative() => {
                     let required = usize::try_from(-needed)
@@ -1568,7 +1573,10 @@ impl LlamaModel {
         };
 
         match size {
-            0 => Err(TokenToStringError::UnknownTokenType),
+            // 0 means "this token has no text of its own" — a control or unknown
+            // token, which llama.cpp suppresses unless special tokens were asked
+            // for. An empty piece, not an error.
+            0 => Ok(Vec::new()),
             i if i.is_negative() => Err(TokenToStringError::InsufficientBufferSpace(i)),
             size => {
                 // SAFETY: the bytes come from llama.cpp's own output and contain no interior NUL,
@@ -1626,7 +1634,10 @@ impl LlamaModel {
         };
 
         match size {
-            0 => Err(TokenToStringError::UnknownTokenType),
+            // 0 means "this token has no text of its own" — a control or unknown
+            // token, which llama.cpp suppresses unless special tokens were asked
+            // for. An empty piece, not an error.
+            0 => Ok(Vec::new()),
             i if i.is_negative() => Err(TokenToStringError::InsufficientBufferSpace(i)),
             size => {
                 let len = usize::try_from(size).expect("size is positive and fits into usize");
