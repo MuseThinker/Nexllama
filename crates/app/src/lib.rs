@@ -1140,10 +1140,30 @@ fn try_spawn_backend(
     if let Some(m) = model {
         models.push(m);
     } else if let Some(list) = settings.get("autoLoad").and_then(|v| v.as_array()) {
+        // A stale entry can name a companion file — an MTP head, a projector —
+        // that an earlier version loaded as if it were a model. Bringing that
+        // back beside the real weights every launch is how a library ended up
+        // with two copies of one model. Only paths the library calls a model's
+        // own weights are kept; when the folder cannot be read, every existing
+        // path is kept, because a missing scan is not evidence against one.
+        let mains: Option<Vec<String>> = models_dir(app)
+            .ok()
+            .and_then(|dir| model_index::scan(&dir).ok())
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| row["main"].as_str().map(str::to_string))
+                    .collect()
+            });
         for p in list.iter().filter_map(|v| v.as_str()) {
-            if Path::new(p).exists() {
-                models.push(p.to_string());
+            if !Path::new(p).exists() {
+                continue;
             }
+            if let Some(mains) = &mains {
+                if !mains.iter().any(|m| m == p) {
+                    continue;
+                }
+            }
+            models.push(p.to_string());
         }
     }
     // A bundle is several files: the projector is what lets the model read

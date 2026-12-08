@@ -412,8 +412,13 @@ async fn main() -> anyhow::Result<()> {
             let id = Path::new(model)
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .unwrap_or("model")
-                .to_string();
+                .unwrap_or("model");
+            // The same normalisation `/admin/load` applies: `...-00001-of-00003`
+            // and the model it belongs to are one id. Without it a startup load
+            // and a click on the same checkpoint produced two entries that
+            // released each other, and a request naming either found the other
+            // one gone.
+            let id = model_index::split_stem(id).to_string();
             let n_gpu_layers = cfg.n_gpu_layers;
             let n_ctx = cfg.n_ctx;
             let load_mtp = cfg.load_mtp;

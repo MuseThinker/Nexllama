@@ -604,9 +604,14 @@ async function persistAutoLoad() {
   if (!hasTauri) return;
   try {
     const s = await invoke('get_settings');
+    // Only a bundle's own weights are remembered. A companion file that was
+    // once loaded as a model must not come back on the next launch beside the
+    // real one.
+    const mains = new Set(localModels.map((b) => b.main).filter(Boolean));
     const loaded = (status.models ?? [])
       .filter((m) => !m.cloud && m.loaded !== false && m.path)
-      .map((m) => m.path);
+      .map((m) => m.path)
+      .filter((p) => mains.size === 0 || mains.has(p));
     // Never erase the list because nothing happens to be resident: a poll taken
     // during a restart, or a model that has been released to make room, would
     // otherwise leave the next launch with nothing to load.
