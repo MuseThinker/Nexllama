@@ -217,18 +217,16 @@ pub fn bundle(name: &str, dir: &str, files: Vec<serde_json::Value>) -> serde_jso
             .find(|f| f["role"] == role)
             .map(|f| f["path"].clone())
     };
-    // The name is a hint; the header is the verdict. Main weights get named
-    // after the family they serve — "…-MTP", "…-EAGLE" — exactly the way draft
-    // heads are, so a folder can hold two files whose names both say "draft"
-    // while only one is a full model. Among the candidates, the largest one
-    // whose header can actually be read is the main file: a stripped head is
-    // never the biggest GGUF in its own folder, and loading the second-biggest
-    // file as the model is the one outcome worse than offering nothing.
-    let main = {
-        let mut candidates: Vec<&serde_json::Value> = files
-            .iter()
-            .filter(|f| matches!(f["role"].as_str(), Some("main") | Some("draft")))
-            .collect();
+    // The weights, and only the weights. A drafter's file can be named after the
+    // family it serves and can carry a readable header, so "the largest file
+    // whose header can be read" picked a 1 GB MTP head over a 10 MB first shard
+    // — and a head has no trunk, so loading it as the model dereferences tensors
+    // that are not there and ends the process. A drafter is the main file only
+    // when the folder holds nothing else: a bundle of one drafter is still worth
+    // showing, and better than an empty row.
+    let largest_readable = |role: &str| -> Option<serde_json::Value> {
+        let mut candidates: Vec<&serde_json::Value> =
+            files.iter().filter(|f| f["role"] == role).collect();
         candidates.sort_by_key(|f| std::cmp::Reverse(f["size"].as_u64().unwrap_or(0)));
         candidates
             .iter()
@@ -239,11 +237,12 @@ pub fn bundle(name: &str, dir: &str, files: Vec<serde_json::Value>) -> serde_jso
                     .unwrap_or(false)
             })
             // Nothing could be read — a listing taken before the files existed,
-            // or unreadable headers. Fall back to the largest file named as a
-            // main model so a bundle still names a model rather than none.
-            .or_else(|| candidates.iter().find(|f| f["role"] == "main"))
+            // or unreadable headers. Fall back to the largest file with that
+            // role so a bundle still names a model rather than none.
+            .or_else(|| candidates.first())
             .map(|f| f["path"].clone())
     };
+    let main = largest_readable("main").or_else(|| largest_readable("draft"));
     let loras: Vec<serde_json::Value> = files
         .iter()
         .filter(|f| f["role"] == "lora")
@@ -614,6 +613,46 @@ mod tests {
                 .as_str()
                 .and_then(|p| p.rsplit(['/', '\\']).next()),
             Some("Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf")
+        );
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A sidecar head can be the biggest GGUF with a readable header in its own
+    /// folder. It must still never be the model: a head has no trunk, and
+    /// loading one as the model is what took the daemon down with an access
+    /// violation inside `ggml_can_repeat`.
+    #[test]
+    fn a_drafter_sidecar_is_never_the_main_weights() {
+        let root = std::env::temp_dir().join(format!("nexllama-sidecar-{}", std::process::id()));
+        let dir = root.join("ggml-orgQwen4-35B-A3B-GGUF");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"),
+            b"not a gguf",
+        )
+        .unwrap();
+        std::fs::write(dir.join("mmproj-Qwen4-35B-A3B-Q8_0.gguf"), b"not a gguf").unwrap();
+        // A minimal, *readable* GGUF header: magic, version, no tensors, no kv.
+        let mut head = Vec::new();
+        head.extend_from_slice(b"GGUF");
+        head.extend_from_slice(&3u32.to_le_bytes());
+        head.extend_from_slice(&0u64.to_le_bytes());
+        head.extend_from_slice(&0u64.to_le_bytes());
+        let mtp = dir.join("mtp-Qwen4-35B-A3B-Q4_0.gguf");
+        std::fs::write(&mtp, &head).unwrap();
+        assert!(
+            gguf_probe::probe(&mtp).is_ok(),
+            "the fixture's head has to be readable, or this test proves nothing"
+        );
+
+        let rows = scan(&root).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0]["main"]
+                .as_str()
+                .and_then(|p| p.rsplit(['/', '\\']).next()),
+            Some("Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf")
         );
 
         std::fs::remove_dir_all(&root).ok();
