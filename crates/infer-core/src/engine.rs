@@ -1448,13 +1448,28 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
         }
     };
 
+    // llama.cpp's MTP session requires the head's output width to equal the
+    // target's hidden width, and only checks it when the session is built — on
+    // the first reply, as `decode failed: MTP session: ...`. A conversion can
+    // ship a head whose width does not match (the unsloth Qwen4 quants do).
+    // Checking here turns "every reply fails" into "the model runs without
+    // speculation, and the load says why".
+    let mtp_width_mismatch = mtp_draft_ctx.is_some() && model.n_embd_out() != model.n_embd();
+    if mtp_width_mismatch {
+        mtp_draft_ctx = None;
+    }
+
     // A separately published draft model is its own set of weights, so it gets
     // its own model and context — built here rather than per request, because a
     // second KV cache is not something to rebuild for every reply.
     let draft_kind = cfg.draft_model.as_deref().map(draft_kind);
     // Set when a requested drafter cannot be brought up. The model still loads;
     // this is reported so the caller knows drafting is off and why.
-    let mut draft_error: Option<String> = None;
+    let mut draft_error: Option<String> = mtp_width_mismatch.then(|| {
+        "this model's MTP head is a different width from its hidden state, so speculative \
+         decoding is off"
+            .to_string()
+    });
     let draft_model = match cfg.draft_model.as_ref() {
         Some(path) if draft_kind == Some(DraftKind::Mtp) => {
             // An MTP head is not a drafter on its own: its GGUF holds the last
