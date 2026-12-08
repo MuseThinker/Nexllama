@@ -1448,29 +1448,52 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
         }
     };
 
-    // llama.cpp's MTP session requires the head's output width to equal the
-    // target's hidden width, and only checks it when the session is built — on
-    // the first reply, as `decode failed: MTP session: ...`. A conversion can
-    // ship a head whose width does not match (the unsloth Qwen4 quants do).
-    // Checking here turns "every reply fails" into "the model runs without
-    // speculation, and the load says why".
-    let mtp_width_mismatch = mtp_draft_ctx.is_some() && model.n_embd_out() != model.n_embd();
-    if mtp_width_mismatch {
-        mtp_draft_ctx = None;
-    }
-
     // A separately published draft model is its own set of weights, so it gets
     // its own model and context — built here rather than per request, because a
     // second KV cache is not something to rebuild for every reply.
     let draft_kind = cfg.draft_model.as_deref().map(draft_kind);
     // Set when a requested drafter cannot be brought up. The model still loads;
     // this is reported so the caller knows drafting is off and why.
-    let mut draft_error: Option<String> = mtp_width_mismatch.then(|| {
-        "this model's MTP head is a different width from its hidden state, so speculative \
-         decoding is off"
-            .to_string()
-    });
+    let mut draft_error: Option<String> = None;
     let draft_model = match cfg.draft_model.as_ref() {
+        Some(path) if draft_kind == Some(DraftKind::Mtp) => {
+            // A published head is a stripped model: the last block and the
+            // next-token layer, with the trunk it was cut from left behind. It
+            // can draft for the target only when its output width is the
+            // target's hidden width — the check llama.cpp's session makes, and
+            // the one the published Qwen4 heads fail (they report the gated
+            // residual width, 4 x 2048), which is why pairing one made every
+            // message fail. Loading it here is what gives the real numbers.
+            let _ = ready.send(LoadEvent::Phase("loading draft model".into()));
+            let params = LlamaModelParams::default()
+                .with_n_gpu_layers(cfg.n_gpu_layers)
+                .with_main_gpu(cfg.main_gpu)
+                .with_load_mode(cfg.load_mode.into())
+                .with_use_mlock(cfg.use_mlock)
+                .with_load_mtp(true);
+            match LlamaModel::load_from_file(backend, path, &params) {
+                Ok(m) => {
+                    let head = u32::try_from(m.n_embd_out()).unwrap_or(0);
+                    let target = u32::try_from(model.n_embd()).unwrap_or(0);
+                    if head != 0 && target != 0 && head != target {
+                        tracing::warn!(head, target, "an MTP head that does not pair is skipped");
+                        draft_error = Some(format!(
+                            "the MTP head beside this model cannot pair with it (head                              {head}-wide, model {target}-wide), so speculative decoding is off;                              the head bundled in the weights is the one this model can use"
+                        ));
+                        None
+                    } else {
+                        Some(m)
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = ?e, "MTP head failed to load; loading without it");
+                    draft_error = Some(format!(
+                        "the MTP head could not be loaded, so speculative decoding is off ({e})"
+                    ));
+                    None
+                }
+            }
+        }
         Some(path) => {
             if class != gguf_probe::ModelClass::Llm {
                 let _ = ready.send(LoadEvent::Error(
@@ -1496,14 +1519,11 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
             // Same placement and read-strategy questions as the main model: a
             // draft on the wrong GPU is worse than no draft, and mmap/mlock/dio
             // mean just as much for a second multi-gigabyte file.
-            let mut params = LlamaModelParams::default()
+            let params = LlamaModelParams::default()
                 .with_n_gpu_layers(cfg.n_gpu_layers)
                 .with_main_gpu(cfg.main_gpu)
                 .with_load_mode(cfg.load_mode.into())
                 .with_use_mlock(cfg.use_mlock);
-            if draft_kind == Some(DraftKind::Mtp) {
-                params = params.with_load_mtp(true);
-            }
             match LlamaModel::load_from_file(backend, path, &params) {
                 Ok(m) => Some(m),
                 Err(e) => {
@@ -1518,17 +1538,6 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
         None => None,
     };
     let mut draft_ctx = match draft_model.as_ref() {
-        Some(dm) if draft_kind == Some(DraftKind::Mtp) && dm.n_embd_out() != model.n_embd() => {
-            // The session checks this at the first reply; checking here keeps
-            // the model usable instead of failing every message.
-            tracing::warn!("the MTP head's width does not match the model; not drafting");
-            draft_error = Some(
-                "the MTP head beside this model does not match its hidden width, so \
-                 speculative decoding is off"
-                    .into(),
-            );
-            None
-        }
         Some(dm) => {
             let _ = ready.send(LoadEvent::Phase("creating draft context".into()));
             // An MTP head is a model whose trunk was stripped away: nothing but
@@ -1555,6 +1564,8 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
                     .with_ctx_other(&ctx)
             };
             if draft_kind == Some(DraftKind::Mtp) {
+                // A head that paired with the target above is walked by the MTP
+                // graph, so its context is named for what it is.
                 params = params
                     .with_ctx_type(LlamaContextType::Mtp)
                     .with_n_seq_max(1);
