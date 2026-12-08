@@ -21,11 +21,16 @@
 //! - draft acceptance is reported alongside speed, since a drafter that is
 //!   wrong is a second forward pass with nothing to show for it.
 //!
-//! Greedy decoding is deliberately *not* used. With temperature 0 and thinking
-//! forced off, the drafter agrees with the target almost every token on a
-//! predictable continuation, which measured ~89% acceptance and ~89 tok/s for
-//! a configuration that a real sampled reply runs at ~13% acceptance and
+//! Greedy decoding is not the protocol. With temperature 0 and thinking forced
+//! off, the drafter agrees with the target almost every token on a predictable
+//! continuation, which measured ~89% acceptance and ~89 tok/s for a
+//! configuration that a real sampled reply runs at ~13% acceptance and
 //! ~41 tok/s. That is a best case no chat ever sees.
+//!
+//! Two MTP rows are the exception, and they say so in their labels: a
+//! publisher's own MTP numbers are usually greedy, and comparing a sampled
+//! sweep against them without a greedy reference point is comparing two
+//! different questions.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -103,6 +108,15 @@ pub struct TuneCapabilities {
 pub struct TuneCandidate {
     /// A human-readable name, unique within a plan.
     pub label: String,
+    /// Decode greedily for this candidate only.
+    ///
+    /// The sweep samples a reply the way chat does (temperature 0.8), because
+    /// greedy decoding makes a drafter look better than any real reply. A
+    /// publisher's own MTP numbers are usually greedy, though, so a couple of
+    /// greedy rows are measured beside the sampled ones to make the comparison
+    /// honest in the other direction: the label says which is which.
+    #[serde(default)]
+    pub greedy: bool,
     /// Fixed for the whole sweep; repeated so the report stands alone.
     pub n_ctx: u32,
     pub n_batch: u32,
@@ -245,6 +259,15 @@ pub fn quick_plan(caps: &TuneCapabilities) -> Vec<TuneCandidate> {
                 caps.kv,
             ));
         }
+        // The same depths with greedy decoding, which is how a publisher's own
+        // MTP benchmark is usually run. Two rows, not five: this is a reference
+        // point, not another sweep.
+        for depth in [2, 3] {
+            let mut c = candidate(caps, Drafter::Mtp, depth, true, 2048, 512, caps.kv);
+            c.greedy = true;
+            c.label = format!("{} (greedy)", c.label);
+            plan.push(c);
+        }
     }
     if caps.draft_model.is_some() {
         for depth in [1, 2, 3, 4, 6] {
@@ -294,6 +317,7 @@ pub fn cross_plan(best: &TuneCandidate) -> Vec<TuneCandidate> {
         }
         out.push(TuneCandidate {
             label: label(&name, fa, n_ubatch, n_batch, kv),
+            greedy: false,
             n_ctx: best.n_ctx,
             n_batch,
             n_ubatch,
@@ -331,6 +355,7 @@ pub fn final_candidate(c: &TuneCandidate) -> Option<TuneCandidate> {
     let name = c.label.split(" fa=").next().unwrap_or("draft").to_string();
     Some(TuneCandidate {
         label: label(&name, true, c.n_ubatch, c.n_batch, kv),
+        greedy: false,
         flash_attn: true,
         kv,
         ..c.clone()
@@ -367,6 +392,7 @@ pub fn deep_cross_plan(winners: &[TuneCandidate]) -> Vec<TuneCandidate> {
                     }
                     out.push(TuneCandidate {
                         label: label(&name, fa, n_ubatch, n_batch, kv),
+                        greedy: false,
                         n_ctx: base.n_ctx,
                         n_batch,
                         n_ubatch,
@@ -409,6 +435,7 @@ fn candidate(
     };
     TuneCandidate {
         label: label(&name, fa, n_ubatch, n_batch, kv),
+        greedy: false,
         n_ctx: caps.n_ctx.max(2048),
         n_batch,
         n_ubatch,
@@ -649,10 +676,10 @@ fn measure_candidate(
         // round: at temperature 0 the drafter imitates the argmax the target
         // would pick, so acceptance approached 90% on a predictable prompt and
         // the report promised speeds a sampled reply never reaches.
-        temperature: 0.8,
-        top_k: 40,
-        top_p: 0.95,
-        min_p: 0.05,
+        temperature: if candidate.greedy { 0.0 } else { 0.8 },
+        top_k: if candidate.greedy { 1 } else { 40 },
+        top_p: if candidate.greedy { 1.0 } else { 0.95 },
+        min_p: if candidate.greedy { 0.0 } else { 0.05 },
         seed,
         max_tokens,
         // A no-drafter candidate must really be plain decoding. Leaving this
@@ -838,7 +865,7 @@ mod tests {
         let plan = quick_plan(&caps(true, true));
         let mtp: Vec<u32> = plan
             .iter()
-            .filter(|p| p.drafter == Drafter::Mtp)
+            .filter(|p| p.drafter == Drafter::Mtp && !p.greedy)
             .map(|p| p.draft_n_max)
             .collect();
         let side: Vec<u32> = plan
@@ -848,6 +875,19 @@ mod tests {
             .collect();
         assert_eq!(mtp, vec![1, 2, 3, 4, 6]);
         assert_eq!(side, vec![1, 2, 3, 4, 6]);
+
+        // Two greedy MTP rows sit beside the sampled ones as a reference point
+        // for a publisher's own benchmark, which is usually greedy.
+        let greedy: Vec<u32> = plan
+            .iter()
+            .filter(|p| p.drafter == Drafter::Mtp && p.greedy)
+            .map(|p| p.draft_n_max)
+            .collect();
+        assert_eq!(greedy, vec![2, 3]);
+        assert!(plan
+            .iter()
+            .filter(|p| p.greedy)
+            .all(|p| p.label.ends_with("(greedy)")));
     }
 
     #[test]

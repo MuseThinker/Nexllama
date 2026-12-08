@@ -1471,29 +1471,6 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
             .to_string()
     });
     let draft_model = match cfg.draft_model.as_ref() {
-        Some(path) if draft_kind == Some(DraftKind::Mtp) => {
-            // An MTP head is not a drafter on its own: its GGUF holds the last
-            // block and the next-token layer with the trunk stripped away, and
-            // the MTP graph reads the target's hidden state — which this file
-            // does not have. Building that graph reserves against missing
-            // trunk tensors, llama.cpp dereferences a null one, and the process
-            // dies inside `ggml_can_repeat` with no error to report (0xc0000005).
-            //
-            // llama.cpp's separate-draft path cannot use one either (it answers
-            // "model doesn't contain MTP layers"). A head works only bundled in
-            // the target, which is `load_mtp`; this file is skipped and the
-            // reason is reported instead of taking the daemon down.
-            tracing::warn!(
-                draft = %path.display(),
-                "an MTP head cannot draft on its own; loading without it"
-            );
-            draft_error = Some(
-                "the MTP head beside this model cannot draft on its own — it needs the target's \
-                 own weights. The model is loaded without speculative decoding"
-                    .into(),
-            );
-            None
-        }
         Some(path) => {
             if class != gguf_probe::ModelClass::Llm {
                 let _ = ready.send(LoadEvent::Error(
@@ -1512,19 +1489,21 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
             let _ = ready.send(LoadEvent::Phase("loading draft model".into()));
             // An MTP checkpoint ships its head as ordinary tensors that llama.cpp
             // skips unless asked for them, so asking is the difference between a
-            // draft head and a file full of weights nothing points at.
+            // draft head and a file full of weights nothing points at. The Qwen4
+            // repository publishes such heads and recommends the Q8_0 one over
+            // the copy bundled in the weights, because it is measurably faster.
+            //
             // Same placement and read-strategy questions as the main model: a
             // draft on the wrong GPU is worse than no draft, and mmap/mlock/dio
             // mean just as much for a second multi-gigabyte file.
-            // Same placement and read-strategy questions as the main model: a
-            // draft on the wrong GPU is worse than no draft, and mmap/mlock/dio
-            // mean just as much for a second multi-gigabyte file. An MTP head
-            // never reaches here — the arm above refuses it.
-            let params = LlamaModelParams::default()
+            let mut params = LlamaModelParams::default()
                 .with_n_gpu_layers(cfg.n_gpu_layers)
                 .with_main_gpu(cfg.main_gpu)
                 .with_load_mode(cfg.load_mode.into())
                 .with_use_mlock(cfg.use_mlock);
+            if draft_kind == Some(DraftKind::Mtp) {
+                params = params.with_load_mtp(true);
+            }
             match LlamaModel::load_from_file(backend, path, &params) {
                 Ok(m) => Some(m),
                 Err(e) => {
@@ -1539,11 +1518,23 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
         None => None,
     };
     let mut draft_ctx = match draft_model.as_ref() {
+        Some(dm) if draft_kind == Some(DraftKind::Mtp) && dm.n_embd_out() != model.n_embd() => {
+            // The session checks this at the first reply; checking here keeps
+            // the model usable instead of failing every message.
+            tracing::warn!("the MTP head's width does not match the model; not drafting");
+            draft_error = Some(
+                "the MTP head beside this model does not match its hidden width, so \
+                 speculative decoding is off"
+                    .into(),
+            );
+            None
+        }
         Some(dm) => {
             let _ = ready.send(LoadEvent::Phase("creating draft context".into()));
-            // An ordinary context rather than `LlamaContextType::Mtp`: the MTP
-            // graph needs the target's trunk, and a head that arrived as its own
-            // file was refused above.
+            // An MTP head is a model whose trunk was stripped away: nothing but
+            // the last block and the next-token layer, which only the MTP graph
+            // knows how to walk — so its context is named for what it is.
+            // Anything else is an ordinary context.
             //
             // A `DFlash` checkpoint may ship without its own embedding and output
             // heads — it borrows the target's through `ctx_other` — so the paired
@@ -1557,12 +1548,17 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
             // SAFETY: the draft context borrows the parent's buffers, so the
             // parent must outlive it. Both live in this engine and the draft is
             // dropped first.
-            let params = unsafe {
+            let mut params = unsafe {
                 build_ctx(None)
                     .with_n_ctx(NonZeroU32::new(cfg.n_ctx))
                     .with_n_rs_seq(draft_rs)
                     .with_ctx_other(&ctx)
             };
+            if draft_kind == Some(DraftKind::Mtp) {
+                params = params
+                    .with_ctx_type(LlamaContextType::Mtp)
+                    .with_n_seq_max(1);
+            }
             match dm.new_context(backend, params) {
                 Ok(c) => Some(c),
                 Err(e) => {
