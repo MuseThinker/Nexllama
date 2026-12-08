@@ -1448,13 +1448,38 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
         }
     };
 
+    // The MTP session pairs a head with its target only when the head's output
+    // width equals the target's hidden width, and it checks that when the
+    // session is built — on the first reply. Some Qwen4 quants report the gated
+    // residual width (4 streams x hidden) instead, so the pair is rejected there
+    // and every message fails with `decode failed: MTP session: incompatible
+    // MTP contexts`. The same two numbers are checkable here, at load: a head
+    // that cannot pair is dropped, the model loads, and the reason is reported.
+    let mut draft_width_note: Option<String> = None;
+    if mtp_draft_ctx.is_some() {
+        let head = u32::try_from(model.n_embd_out()).unwrap_or(0);
+        let target = u32::try_from(model.n_embd()).unwrap_or(0);
+        if head != 0 && target != 0 && head != target {
+            tracing::warn!(
+                head,
+                target,
+                "the bundled MTP head does not pair with the model"
+            );
+            mtp_draft_ctx = None;
+            draft_width_note = Some(format!(
+                "this model's MTP head is {head}-wide against a {target}-wide hidden state, so \
+                 speculative decoding is off"
+            ));
+        }
+    }
+
     // A separately published draft model is its own set of weights, so it gets
     // its own model and context — built here rather than per request, because a
     // second KV cache is not something to rebuild for every reply.
     let draft_kind = cfg.draft_model.as_deref().map(draft_kind);
     // Set when a requested drafter cannot be brought up. The model still loads;
     // this is reported so the caller knows drafting is off and why.
-    let mut draft_error: Option<String> = None;
+    let mut draft_error: Option<String> = draft_width_note;
     let draft_model = match cfg.draft_model.as_ref() {
         Some(path) if draft_kind == Some(DraftKind::Mtp) => {
             // A published head is a stripped model: the last block and the
