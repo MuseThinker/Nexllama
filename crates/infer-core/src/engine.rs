@@ -1465,6 +1465,10 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
             // residual width, 4 x 2048), which is why pairing one made every
             // message fail. Loading it here is what gives the real numbers.
             let _ = ready.send(LoadEvent::Phase("loading draft model".into()));
+            // The head is a stripped model: its tensors are the nextn block,
+            // and without this flag llama.cpp loads none of them and the draft
+            // graph asserts "MTP block missing, load the model with MTP
+            // enabled".
             let params = LlamaModelParams::default()
                 .with_n_gpu_layers(cfg.n_gpu_layers)
                 .with_main_gpu(cfg.main_gpu)
@@ -1478,7 +1482,9 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
                     if head != 0 && target != 0 && head != target {
                         tracing::warn!(head, target, "an MTP head that does not pair is skipped");
                         draft_error = Some(format!(
-                            "the MTP head beside this model cannot pair with it (head                              {head}-wide, model {target}-wide), so speculative decoding is off;                              the head bundled in the weights is the one this model can use"
+                            "the MTP head beside this model cannot pair with it (head {head}-wide, \
+                             model {target}-wide), so speculative decoding is off; the head bundled \
+                             in the weights is the one this model can use"
                         ));
                         None
                     } else {
