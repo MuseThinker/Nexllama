@@ -26,6 +26,10 @@ fn main() {
                 p.nextn_tensors
             );
             println!("class        : {}", p.classify().as_str());
+            println!(
+                "lazy weights : {} MiB",
+                p.lazy_weights_bytes / (1024 * 1024)
+            );
         }
         Err(e) => {
             eprintln!("{path}: {e}");

@@ -63,6 +63,57 @@ const STRING_TAG: u32 = 8;
 const ARRAY_TAG: u32 = 9;
 const U32_TAG: u32 = 4;
 
+/// A tensor descriptor with a real shape and ggml type, for tests that need a
+/// tensor's byte size (the plain helper's dummies are 4×4 f32).
+struct TensorDesc {
+    name: &'static str,
+    dims: &'static [u64],
+    ggml_type: u32,
+}
+
+fn gguf_with_descriptors(
+    kvs: Vec<(&'static str, u32, KvValue)>,
+    tensors: &[TensorDesc],
+) -> Vec<u8> {
+    let mut w = Vec::new();
+    w.extend_from_slice(b"GGUF");
+    w.extend_from_slice(&2u32.to_le_bytes());
+    w.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    w.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+    for (key, tag, value) in kvs {
+        w.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        w.extend_from_slice(key.as_bytes());
+        w.extend_from_slice(&tag.to_le_bytes());
+        match value {
+            KvValue::U32(v) => w.extend_from_slice(&v.to_le_bytes()),
+            KvValue::U64(v) => w.extend_from_slice(&v.to_le_bytes()),
+            KvValue::String(s) => {
+                w.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                w.extend_from_slice(s.as_bytes());
+            }
+            KvValue::StringArray(items) => {
+                w.extend_from_slice(&STRING_TAG.to_le_bytes());
+                w.extend_from_slice(&(items.len() as u64).to_le_bytes());
+                for item in items {
+                    w.extend_from_slice(&(item.len() as u64).to_le_bytes());
+                    w.extend_from_slice(item.as_bytes());
+                }
+            }
+        }
+    }
+    for t in tensors {
+        w.extend_from_slice(&(t.name.len() as u64).to_le_bytes());
+        w.extend_from_slice(t.name.as_bytes());
+        w.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
+        for d in t.dims {
+            w.extend_from_slice(&d.to_le_bytes());
+        }
+        w.extend_from_slice(&t.ggml_type.to_le_bytes());
+        w.extend_from_slice(&0u64.to_le_bytes()); // offset
+    }
+    w
+}
+
 fn read(bytes: Vec<u8>) -> Result<Probe> {
     read_header(Cursor::new(bytes))
 }
@@ -407,6 +458,55 @@ fn an_ordinary_model_has_no_mtp() {
     ))
     .unwrap();
     assert!(!p.has_mtp());
+}
+
+/// llama.cpp's lazy-read path: a per-layer token embedding over 4 GiB is
+/// prefetched from the mmap and never enters VRAM, so a card-side weight budget
+/// must leave it out.
+#[test]
+fn a_huge_per_layer_embedding_is_counted_as_lazy_not_as_device_weights() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    // f16, 512 x 4.5M elements = 4.29 GiB.
+    let huge = read(gguf_with_descriptors(
+        vec![(
+            "general.architecture",
+            STRING_TAG,
+            KvValue::String("qwen4exp"),
+        )],
+        &[
+            TensorDesc {
+                name: "per_layer_token_embd.weight",
+                dims: &[512, 4_500_000],
+                ggml_type: 1,
+            },
+            // Just as big, but llama.cpp does not mark the output embedding
+            // `TENSOR_READ_LAZY`, so it still counts as weights.
+            TensorDesc {
+                name: "token_embd.weight",
+                dims: &[512, 4_500_000],
+                ggml_type: 1,
+            },
+        ],
+    ))
+    .unwrap();
+    assert_eq!(huge.lazy_weights_bytes, 512 * 4_500_000 * 2);
+    assert!(huge.lazy_weights_bytes > 4 * GIB);
+
+    // Under the 4 GiB threshold llama.cpp loads it like any other tensor.
+    let small = read(gguf_with_descriptors(
+        vec![(
+            "general.architecture",
+            STRING_TAG,
+            KvValue::String("qwen4exp"),
+        )],
+        &[TensorDesc {
+            name: "per_layer_token_embd.weight",
+            dims: &[512, 1_000_000],
+            ggml_type: 1,
+        }],
+    ))
+    .unwrap();
+    assert_eq!(small.lazy_weights_bytes, 0);
 }
 
 /// `<arch>.context_length` is the trained context, and it arrives as either a

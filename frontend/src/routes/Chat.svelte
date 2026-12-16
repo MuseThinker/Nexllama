@@ -420,6 +420,10 @@ async function send() {
         messages[messages.length - 1].stats = ev.stats;
         continue;
       }
+      // The final chunk says why the reply ended. `length` is the context or
+      // token limit, and without showing it a cut-off reply reads as finished.
+      const fin = ev?.choices?.[0]?.finish_reason;
+      if (fin) messages[messages.length - 1].finish = fin;
       const delta = ev?.choices?.[0]?.delta?.content;
       if (delta) {
         // `$state` proxies deeply, so writing through the object is enough.
@@ -620,6 +624,9 @@ onMount(() => {
                 a: m.stats.accepted_draft_tokens,
                 pct: Math.round((100 * m.stats.accepted_draft_tokens) / m.stats.draft_tokens),
               })}
+            {/if}
+            {#if m.finish === 'length'}
+              · <span style="color:#e5484d">{$t('chat.truncated')}</span>
             {/if}
           </div>
         {/if}

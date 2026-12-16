@@ -889,7 +889,7 @@ async fn free_the_card_for(
     if free_mb == 0 {
         return None;
     }
-    let weights_mb = infer_core::checkpoint_bytes(path) / (1024 * 1024);
+    let weights_mb = infer_core::ModelFootprint::of(path).weights_mb;
     let kv_mb = infer_core::kv_bytes_per_token(path)
         .unwrap_or(0)
         .saturating_mul(u64::from(n_ctx))
@@ -1964,6 +1964,15 @@ async fn load(
                 .map(|mb| format!("{} MiB", mb))
                 .unwrap_or_else(|| "no dedicated".to_string()),
         ));
+        if cfg.n_ctx <= infer_core::fit::MIN_CTX {
+            notes.push(
+                "that is the smallest automatic context: the model and what travels with it take \
+                 nearly the whole card, so replies will be cut off mid-sentence once the \
+                 conversation fills these tokens. Fewer layers on the GPU (or dropping the \
+                 vision projector) buys context back"
+                    .into(),
+            );
+        }
     }
     let n_ctx = cfg.n_ctx;
 
@@ -4227,7 +4236,7 @@ async fn chat(
         }
         let finish_reason = if stats.tool_calls.is_some() {
             "tool_calls"
-        } else if stats.hit_token_cap {
+        } else if stats.hit_token_cap || stats.hit_context_cap {
             "length"
         } else {
             "stop"
@@ -4303,7 +4312,7 @@ async fn chat(
                 // and a reply that asked for tools reports `tool_calls`.
                 let finish_reason = if stats.tool_calls.is_some() {
                     "tool_calls"
-                } else if stats.hit_token_cap {
+                } else if stats.hit_token_cap || stats.hit_context_cap {
                     "length"
                 } else {
                     "stop"

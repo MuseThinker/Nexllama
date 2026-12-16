@@ -52,10 +52,13 @@ impl ServerProc {
         port: u16,
         parallel: u32,
     ) -> Result<Self, String> {
+        let args = server_args(cfg, port, parallel);
+        // The only record of how the server was started: its own output is
+        // discarded, so without this a bad combination of flags is invisible
+        // and the failure looks like the model's.
+        tracing::info!(exe = %exe.display(), args = ?args, "spawning llama-server");
         let mut cmd = Command::new(exe);
-        cmd.args(server_args(cfg, port, parallel))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        cmd.args(&args).stdout(Stdio::null()).stderr(Stdio::null());
         // A packaged server lives in `<backend>/server/` with its own llama and
         // ggml DLLs, while the CUDA runtime sits one level up in `<backend>/`.
         // Windows only searches the executable's own directory, so the parent is

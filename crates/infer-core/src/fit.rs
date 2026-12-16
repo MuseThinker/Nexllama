@@ -95,7 +95,10 @@ pub const DEFAULT_AUTO_CTX: u32 = 8192;
 
 /// Smallest context worth recommending. Below this a model stops being useful
 /// for anything but the shortest exchange.
-const MIN_CTX: u32 = 2048;
+/// Smallest context an automatic size will ask for. A model that leaves room
+/// for less than this is told this much anyway, so the reply is short rather
+/// than refusing to load.
+pub const MIN_CTX: u32 = 2048;
 
 /// What a checkpoint costs before a single token of context is allocated.
 ///
@@ -106,7 +109,13 @@ const MIN_CTX: u32 = 2048;
 /// ladder alone cannot answer.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ModelFootprint {
-    /// Weights on disk, in MiB.
+    /// Weights that occupy device memory, in MiB.
+    ///
+    /// The checkpoint's files minus the tensors llama.cpp reads lazily out of
+    /// the mmap: a `per_layer_token_embd.weight` above 4 GiB (Qwen4's is about
+    /// 11 GiB) stays in host memory with the default load mode, so counting it
+    /// here made a 35B checkpoint look bigger than a 24 GB card and pushed the
+    /// automatic context down to its floor.
     pub weights_mb: u64,
     /// KV cache bytes per token per sequence, at llama.cpp's default cache type.
     /// `None` when the header does not state the shape.
@@ -120,7 +129,12 @@ impl ModelFootprint {
     /// KV figure unknown, which makes the answer narrower, not wrong — the caller
     /// then falls back to the device ladder it used before.
     pub fn of(path: &Path) -> Self {
-        let weights_mb = mb(checkpoint_bytes(path) as usize);
+        let lazy_bytes: u64 = checkpoint_shards(path)
+            .iter()
+            .filter_map(|shard| gguf_probe::probe(shard).ok())
+            .map(|p| p.lazy_weights_bytes)
+            .sum();
+        let weights_mb = mb(checkpoint_bytes(path).saturating_sub(lazy_bytes) as usize);
         let kv_bytes_per_token = gguf_probe::probe(path)
             .ok()
             .and_then(|p| p.kv_bytes_per_token());
@@ -128,6 +142,42 @@ impl ModelFootprint {
             weights_mb,
             kv_bytes_per_token,
         }
+    }
+}
+
+/// The files a checkpoint is spread over: the named one alone, or every shard
+/// sharing its stem when it is part of a split model.
+///
+/// A split checkpoint's tensors are spread across its shards — Qwen4's huge
+/// per-layer token embedding sits alone in the second shard — so anything read
+/// from the tensors has to read all of them, not just the first.
+fn checkpoint_shards(path: &Path) -> Vec<std::path::PathBuf> {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return vec![path.to_path_buf()];
+    };
+    // `model-00001-of-00003.gguf` → `model`, the part every shard shares.
+    let base = name.split("-0000").next().unwrap_or(name);
+    if base == name {
+        return vec![path.to_path_buf()];
+    }
+    let mut shards = Vec::new();
+    if let Some(dir) = path.parent() {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let file = entry.file_name().to_string_lossy().to_string();
+                if file.to_ascii_lowercase().ends_with(".gguf")
+                    && file.starts_with(base)
+                    && file.contains("-of-")
+                {
+                    shards.push(entry.path());
+                }
+            }
+        }
+    }
+    if shards.is_empty() {
+        vec![path.to_path_buf()]
+    } else {
+        shards
     }
 }
 
@@ -139,25 +189,9 @@ impl ModelFootprint {
 /// 48 GB card came to be handed 131k tokens of KV.
 pub fn checkpoint_bytes(path: &Path) -> u64 {
     let single = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
-        return single;
-    };
-    // `model-00001-of-00003.gguf` → `model`, the part every shard shares.
-    let base = name.split("-0000").next().unwrap_or(name);
-    if base == name {
-        return single;
-    }
     let mut total = 0u64;
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let file = entry.file_name().to_string_lossy().to_string();
-            if file.to_ascii_lowercase().ends_with(".gguf")
-                && file.starts_with(base)
-                && file.contains("-of-")
-            {
-                total += entry.metadata().map(|m| m.len()).unwrap_or(0);
-            }
-        }
+    for shard in checkpoint_shards(path) {
+        total += std::fs::metadata(&shard).map(|m| m.len()).unwrap_or(0);
     }
     total.max(single)
 }
@@ -717,6 +751,23 @@ mod tests {
         assert_eq!(
             auto_ctx("llm", Some(262_144), oversized, &machine(24 * 1024)),
             2_048
+        );
+    }
+
+    /// Qwen4-35B on a 24 GB card: ~30 GB on disk, but ~19.5 GB of it goes to
+    /// the card — the ~11 GB `per_layer_token_embd.weight` is read lazily out
+    /// of the mmap, so the footprint leaves it out. What remains still fits
+    /// the 32k rung; counting the lazy tensor as weights is what drove it to
+    /// the floor.
+    #[test]
+    fn a_model_whose_huge_embedding_is_lazy_keeps_the_device_rung() {
+        let qwen4 = ModelFootprint {
+            weights_mb: 19_566,
+            kv_bytes_per_token: Some(11 * 2 * 256 * 2 * 2),
+        };
+        assert_eq!(
+            auto_ctx_kv("llm", Some(1_048_576), qwen4, &machine(24_575), true),
+            32_768
         );
     }
 

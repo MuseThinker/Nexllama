@@ -182,6 +182,18 @@ pub struct Probe {
     pub audio_encoder: bool,
     /// Whether the file is a projector with a vision encoder.
     pub vision_encoder: bool,
+    /// Bytes of tensors llama.cpp reads lazily through the mmap instead of
+    /// loading them into device memory.
+    ///
+    /// A `per_layer_token_embd.weight` above 4 GiB is flagged `TENSOR_READ_LAZY`
+    /// by the architectures that have one (Qwen4's is ~11 GiB) and, with the
+    /// default mmap load mode, its rows are prefetched from the file on demand
+    /// — it stays in host memory even when every layer is offloaded. The
+    /// checkpoint's byte total counts it, so a card-side budget has to subtract
+    /// it first: counting it as weights was what made a 35B on a 24 GB card
+    /// look like it filled the card and dropped the automatic context to the
+    /// floor.
+    pub lazy_weights_bytes: u64,
 }
 
 impl Probe {
@@ -376,6 +388,7 @@ fn read_header<R: BufRead + Seek>(mut reader: R) -> Result<Probe, ProbeError> {
         expert_count: None,
         audio_encoder: false,
         vision_encoder: false,
+        lazy_weights_bytes: 0,
     };
 
     for _ in 0..kv_count {
@@ -474,13 +487,78 @@ fn read_header<R: BufRead + Seek>(mut reader: R) -> Result<Probe, ProbeError> {
         }
     }
 
-    let (cls_head, nextn) = scan_tensors(&mut reader, tensor_count)?;
+    let (cls_head, nextn, lazy_bytes) = scan_tensors(&mut reader, tensor_count)?;
     found.cls_head = cls_head;
     found.nextn_tensors = nextn;
+    found.lazy_weights_bytes = lazy_bytes;
     Ok(found)
 }
 
-/// Walk the tensor descriptors looking for llama.cpp's classification head.
+/// llama.cpp's threshold for automatic lazy reading (`lazy_read::auto_min_size`).
+const LAZY_READ_MIN_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Block size and block byte size of a ggml tensor type, mirroring
+/// `ggml_blck_size` / `ggml_type_size`. `None` for a type this reader does not
+/// know (removed types, or ones added after it was written).
+fn ggml_type_layout(ggml_type: u32) -> Option<(u64, u64)> {
+    Some(match ggml_type {
+        0 => (1, 4),      // f32
+        1 => (1, 2),      // f16
+        2 => (32, 18),    // q4_0
+        3 => (32, 20),    // q4_1
+        6 => (32, 22),    // q5_0
+        7 => (32, 24),    // q5_1
+        8 => (32, 34),    // q8_0
+        9 => (32, 36),    // q8_1
+        10 => (256, 84),  // q2_K
+        11 => (256, 110), // q3_K
+        12 => (256, 144), // q4_K
+        13 => (256, 176), // q5_K
+        14 => (256, 210), // q6_K
+        15 => (256, 292), // q8_K
+        16 => (256, 66),  // iq2_xxs
+        17 => (256, 74),  // iq2_xs
+        18 => (256, 98),  // iq3_xxs
+        19 => (256, 50),  // iq1_s
+        20 => (32, 18),   // iq4_nl
+        21 => (256, 110), // iq3_s
+        22 => (256, 82),  // iq2_s
+        23 => (256, 136), // iq4_xs
+        24 => (1, 1),     // i8
+        25 => (1, 2),     // i16
+        26 => (1, 4),     // i32
+        27 => (1, 8),     // i64
+        28 => (1, 8),     // f64
+        29 => (256, 56),  // iq1_m
+        30 => (1, 2),     // bf16
+        34 => (256, 54),  // tq1_0
+        35 => (256, 66),  // tq2_0
+        39 => (32, 17),   // mxfp4
+        40 => (64, 36),   // nvfp4
+        41 => (128, 18),  // q1_0
+        42 => (64, 18),   // q2_0
+        43 => (1, 1),     // f8_e4m3
+        _ => return None,
+    })
+}
+
+/// Byte size of one tensor, the way `ggml_nbytes` computes it: the first row is
+/// `ggml_row_size(type, ne[0])` and that is multiplied by the remaining extents.
+fn tensor_bytes(ggml_type: u32, dims: &[u64]) -> Option<u64> {
+    let (blck, size) = ggml_type_layout(ggml_type)?;
+    let first = *dims.first()?;
+    if blck == 0 || first % blck != 0 {
+        return None;
+    }
+    let mut total = (first / blck) * size;
+    for &d in &dims[1..] {
+        total = total.checked_mul(d)?;
+    }
+    Some(total)
+}
+
+/// Walk the tensor descriptors looking for llama.cpp's classification head,
+/// the MTP fallback signal, and tensors that will be read lazily.
 ///
 /// The head is what separates a BERT reranker from the embedding model it shares
 /// everything else with, and it is not in the KV section, so this is the only
@@ -488,9 +566,10 @@ fn read_header<R: BufRead + Seek>(mut reader: R) -> Result<Probe, ProbeError> {
 fn scan_tensors<R: BufRead + Seek>(
     reader: &mut R,
     tensor_count: u64,
-) -> Result<(bool, bool), ProbeError> {
+) -> Result<(bool, bool, u64), ProbeError> {
     let mut cls = false;
     let mut nextn = false;
+    let mut lazy_bytes = 0u64;
     for _ in 0..tensor_count {
         let name = read_string(reader)?;
         if name == "cls" || name.starts_with("cls.") {
@@ -507,13 +586,28 @@ fn scan_tensors<R: BufRead + Seek>(
             nextn = true;
         }
         let n_dims = read_u32(reader)?;
-        for _ in 0..n_dims {
-            read_u8x8(reader)?;
+        let mut dims = [0u64; 4];
+        for d in 0..n_dims {
+            let dim = u64::from_le_bytes(read_u8x8(reader)?);
+            if (d as usize) < dims.len() {
+                dims[d as usize] = dim;
+            }
         }
-        read_u32(reader)?; // ggml type
+        let ggml_type = read_u32(reader)?;
         read_u8x8(reader)?; // offset
+                            // Only llama.cpp's `TENSOR_READ_LAZY` tensors take the lazy path, and
+                            // the only one any architecture marks that way is the per-layer token
+                            // embedding; in `LLAMA_LAZY_MODE_AUTO` it is lazy only above 4 GiB.
+        if name == "per_layer_token_embd.weight" {
+            let used = &dims[..(n_dims as usize).min(dims.len())];
+            if let Some(bytes) = tensor_bytes(ggml_type, used) {
+                if bytes > LAZY_READ_MIN_BYTES {
+                    lazy_bytes = lazy_bytes.saturating_add(bytes);
+                }
+            }
+        }
     }
-    Ok((cls, nextn))
+    Ok((cls, nextn, lazy_bytes))
 }
 
 fn read_u32<R: BufRead>(reader: &mut R) -> Result<u32, ProbeError> {

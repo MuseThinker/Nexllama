@@ -96,6 +96,11 @@ pub struct GenStats {
     /// "length"` — a truncated reply and a finished one look identical from
     /// the text alone.
     pub hit_token_cap: bool,
+    /// The reply stopped because the context filled up: no token budget was
+    /// set, the model had not finished, and there was nowhere left to write.
+    /// Reported the same way — a reply that ends mid-sentence at the context
+    /// limit is not a finished reply, and the text alone cannot say so.
+    pub hit_context_cap: bool,
     /// Tool calls the model asked for, as an OpenAI `tool_calls` array.
     ///
     /// Set only when the request declared tools and the reply parsed into

@@ -835,15 +835,26 @@ fn validate_contexts(
         SpeculativeContextCapacity {
             batch: draft.n_batch(),
             micro_batch: draft.n_ubatch(),
-            recurrent_slots: draft.n_rs_seq(),
-            recurrent_or_hybrid: draft.model.is_recurrent() || draft.model.is_hybrid(),
+            // An MTP head keeps no rollback slots of its own: its context is
+            // created with `n_rs_seq = 0` (as llama.cpp's own server creates
+            // it) and its state is rolled forward through `accept`, never
+            // back — the recurrent snapshots live in the target, which is what
+            // verification rolls back. Requiring slots here would reject the
+            // very configuration the driver expects.
+            recurrent_slots: 0,
+            recurrent_or_hybrid: false,
         },
         required_draft,
     )
     .map_err(MtpSessionError::IncompatibleContexts)?;
-    if draft.model.n_embd_out() != target.model.n_embd() {
+    // The same comparison llama.cpp's own MTP driver makes: the head's rows
+    // must be as wide as the target's rows, both being the model's output
+    // width. Comparing against the target's *hidden* width instead rejected
+    // heads published for models whose gated residual is wider than the hidden
+    // state (Qwen4: 8192-wide rows from a 2048-wide trunk).
+    if draft.model.n_embd_out() != target.model.n_embd_out() {
         return Err(MtpSessionError::IncompatibleContexts(
-            "draft output width differs from target hidden width",
+            "draft output width differs from target output width",
         ));
     }
     Ok(())

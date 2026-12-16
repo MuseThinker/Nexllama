@@ -1405,7 +1405,9 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
     // it per request would throw that allocation away every time.
     //
     // Both sides need recurrent-state snapshots sized to the draft length, or
-    // a rejected draft cannot be rolled back and verification cannot commit it.
+    // a rejected draft cannot be rolled back and verification cannot commit it
+    // — except the MTP draft context itself, which keeps no snapshots of its
+    // own (`n_rs_seq = 0` below, as llama.cpp's own server creates it).
     let mut mtp_draft_ctx = if mtp_n_max == 0 {
         None
     } else {
@@ -1422,7 +1424,6 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
             )));
             return;
         }
-        let n_rs = (mtp_n_max as i32).max(4) as u32;
         let need = mtp_n_max + 1;
         if cfg.n_batch < need || cfg.n_ubatch < need {
             let _ = ready.send(LoadEvent::Error(format!(
@@ -1434,11 +1435,24 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
         let _ = ready.send(LoadEvent::Phase(format!(
             "creating MTP draft context (n_max={mtp_n_max})"
         )));
-        let mut draft_params = build_ctx(None)
+        let draft_params = build_ctx(None)
             .with_ctx_type(LlamaContextType::Mtp)
-            .with_n_rs_seq(n_rs)
-            .with_n_seq_max(1);
-        draft_params = draft_params.with_n_ctx(NonZeroU32::new(cfg.n_ctx));
+            .with_n_ctx(NonZeroU32::new(cfg.n_ctx))
+            .with_n_rs_seq(0)
+            .with_n_seq_max(1)
+            // The output sizes are llama.cpp's own speculative base params
+            // (`n_outputs_max = n_parallel`, `n_outputs_max_per_seq = 1`).
+            // The target keeps the default, which is `n_batch` rows; asking
+            // the target for one is what trips
+            // `n_outputs_max <= cparams.n_outputs_max` once the head drafts.
+            //
+            // `ctx_other` is deliberately NOT set: with it, the MTP driver
+            // takes its Gemma4-assistant branch (`is_mem_shared`), which
+            // writes every draft token at one position and masks the
+            // extraction — a head with its own KV then collides with
+            // itself (`X == Y`) and the device-rows path is lost.
+            .with_n_outputs_max(1)
+            .with_n_outputs_max_per_seq(1);
         match model.new_context(backend, draft_params) {
             Ok(c) => Some(c),
             Err(e) => {
@@ -1458,12 +1472,11 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
     let draft_model = match cfg.draft_model.as_ref() {
         Some(path) if draft_kind == Some(DraftKind::Mtp) => {
             // A published head is a stripped model: the last block and the
-            // next-token layer, with the trunk it was cut from left behind. It
-            // can draft for the target only when its output width is the
-            // target's hidden width — the check llama.cpp's session makes, and
-            // the one the published Qwen4 heads fail (they report the gated
-            // residual width, 4 x 2048), which is why pairing one made every
-            // message fail. Loading it here is what gives the real numbers.
+            // next-token layer, with the trunk it was cut from left behind.
+            // It pairs with the target when both produce rows of the same
+            // width — the comparison llama.cpp's own MTP driver makes — and a
+            // head from a different model does not, which is reported here
+            // rather than at the first reply.
             let _ = ready.send(LoadEvent::Phase("loading draft model".into()));
             // The head is a stripped model: its tensors are the nextn block,
             // and without this flag llama.cpp loads none of them and the draft
@@ -1478,17 +1491,16 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
             match LlamaModel::load_from_file(backend, path, &params) {
                 Ok(m) => {
                     let head = u32::try_from(m.n_embd_out()).unwrap_or(0);
-                    let target = u32::try_from(model.n_embd()).unwrap_or(0);
-                    if head != 0 && target != 0 && head != target {
+                    let target = u32::try_from(model.n_embd_out()).unwrap_or(0);
+                    if head == 0 || target == 0 || head == target {
+                        Some(m)
+                    } else {
                         tracing::warn!(head, target, "an MTP head that does not pair is skipped");
                         draft_error = Some(format!(
                             "the MTP head beside this model cannot pair with it (head {head}-wide, \
-                             model {target}-wide), so speculative decoding is off; the head bundled \
-                             in the weights is the one this model can use"
+                             model {target}-wide), so speculative decoding is off"
                         ));
                         None
-                    } else {
-                        Some(m)
                     }
                 }
                 Err(e) => {
@@ -1563,19 +1575,31 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
             // SAFETY: the draft context borrows the parent's buffers, so the
             // parent must outlive it. Both live in this engine and the draft is
             // dropped first.
-            let mut params = unsafe {
-                build_ctx(None)
-                    .with_n_ctx(NonZeroU32::new(cfg.n_ctx))
-                    .with_n_rs_seq(draft_rs)
-                    .with_ctx_other(&ctx)
+            let params = unsafe {
+                if draft_kind == Some(DraftKind::Mtp) {
+                    // An MTP head has its own weights and its own KV, so it
+                    // pairs with the target through the hidden states `process`
+                    // hands it — never through `ctx_other`, which would switch
+                    // the driver to its shared-memory branch and make every
+                    // draft token collide with the position before it. The
+                    // output sizes are llama.cpp's own speculative base params
+                    // (`n_outputs_max = n_parallel`, `n_outputs_max_per_seq =
+                    // 1`), and the recurrent slots are zero because the head
+                    // rolls its state forward through `accept`, never back.
+                    build_ctx(None)
+                        .with_n_ctx(NonZeroU32::new(cfg.n_ctx))
+                        .with_ctx_type(LlamaContextType::Mtp)
+                        .with_n_seq_max(1)
+                        .with_n_rs_seq(0)
+                        .with_n_outputs_max(1)
+                        .with_n_outputs_max_per_seq(1)
+                } else {
+                    build_ctx(None)
+                        .with_n_ctx(NonZeroU32::new(cfg.n_ctx))
+                        .with_n_rs_seq(draft_rs)
+                        .with_ctx_other(&ctx)
+                }
             };
-            if draft_kind == Some(DraftKind::Mtp) {
-                // A head that paired with the target above is walked by the MTP
-                // graph, so its context is named for what it is.
-                params = params
-                    .with_ctx_type(LlamaContextType::Mtp)
-                    .with_n_seq_max(1);
-            }
             match dm.new_context(backend, params) {
                 Ok(c) => Some(c),
                 Err(e) => {
@@ -2973,8 +2997,16 @@ fn generate_plain(
     let mut generated = 0usize;
     // Zero means "until the model stops"; the context length is the real bound.
     let cap = params.token_cap();
+    let mut context_full = false;
 
-    while generated < cap && (n_past as usize) < n_ctx {
+    while generated < cap {
+        // Zero means "until the model stops"; the context length is the real
+        // bound, and running into it is not the model's choice, so it is
+        // reported rather than looking like a finished reply.
+        if (n_past as usize) >= n_ctx {
+            context_full = true;
+            break;
+        }
         let token = sampler.sample(ctx, -1);
         // `llama_sampler_sample` already accepts the token; accepting it a
         // second time advances the grammar twice and makes it reject output
@@ -3008,6 +3040,7 @@ fn generate_plain(
         gen_ms: t_gen.elapsed().as_secs_f64() * 1000.0,
         first_token_ms,
         hit_token_cap: params.hit_token_cap(generated),
+        hit_context_cap: context_full,
         ..Default::default()
     })
 }
@@ -3106,16 +3139,21 @@ fn generate_mtp<'m>(
     let mut session = MtpSession::new_with_config(ctx, draft_ctx, config)
         .map_err(|e| InferError::Decode(format!("MTP session: {e}")))?;
 
-    // A resumed request already has the head's cache in step with the target's,
-    // put there by the caller, and emptying it here would throw that away. Only
-    // a fresh prefill starts from an empty draft cache: the session borrows both
-    // contexts, so the cache can only be emptied through it, and a request that
-    // failed mid-round leaves the head's positions ahead of the target's, which
-    // the next prefill would then reject.
+    // A fresh prefill needs the head's cache empty, or the first `process`
+    // collides with whatever a previous request left there. The whole-range
+    // clear is asked for by sequence, not "all sequences": `seq_id = -1` is
+    // rejected outright by the recurrent half of a hybrid memory
+    // (`seq_rm: invalid seq_id (-1)`), which would leave the draft's positions
+    // ahead and fail every subsequent request's prefill with X > Y.
     if start == 0 {
-        session
-            .clear_draft_kv_cache_seq(None, None, None)
+        let cleared = session
+            .clear_draft_kv_cache_seq(Some(0), None, None)
             .map_err(|e| InferError::Decode(format!("MTP draft cache reset: {e}")))?;
+        if !cleared {
+            return Err(InferError::Decode(
+                "MTP: the draft head's cache could not be reset between requests".into(),
+            ));
+        }
     }
 
     // The draft head needs the whole prompt to have gone through the target, so
@@ -3162,6 +3200,7 @@ fn generate_mtp<'m>(
     let mut draft_rounds = 0usize;
     // Zero means "until the model stops"; the context length is the real bound.
     let cap = params.token_cap();
+    let mut context_full = false;
 
     // `next` is sampled but not yet in the target cache.
     let mut next = sampler
@@ -3183,6 +3222,7 @@ fn generate_mtp<'m>(
         // One slot must stay free for the token that comes after this round.
         let room = (n_ctx as i32 - n_past - 1).max(0) as usize;
         if room == 0 {
+            context_full = true;
             break;
         }
 
@@ -3200,9 +3240,14 @@ fn generate_mtp<'m>(
         // from the target's shifted hidden states, which is also what records
         // the rows `accept` later reads. Without this reset the two writers
         // collide and the head is rejected outright.
-        session
+        let trimmed_props = session
             .clear_draft_kv_cache_seq(Some(0), Some(n_past as u32), None)
             .map_err(|e| InferError::Decode(format!("MTP draft kv reset: {e}")))?;
+        if !trimmed_props {
+            return Err(InferError::Decode(
+                "MTP: the draft head's cache could not be reset between rounds".into(),
+            ));
+        }
 
         if k == 0 {
             // No proposal: fall through to the single-token decode below.
@@ -3328,6 +3373,7 @@ fn generate_mtp<'m>(
         accepted_draft_tokens: accepted_draft,
         draft_rounds,
         hit_token_cap: params.hit_token_cap(generated),
+        hit_context_cap: context_full,
         ..Default::default()
     })
 }
@@ -3541,6 +3587,7 @@ fn generate_draft_model<'m, 'd>(
     let mut accepted_draft = 0usize;
     let mut draft_rounds = 0usize;
     let cap = params.token_cap();
+    let mut context_full = false;
 
     let mut next = sampler
         .sample(session.target_context_mut(), -1, false)
@@ -3560,6 +3607,7 @@ fn generate_draft_model<'m, 'd>(
 
         let room = (n_ctx as i32 - n_past - 1).max(0) as usize;
         if room == 0 {
+            context_full = true;
             break;
         }
 
@@ -3680,6 +3728,7 @@ fn generate_draft_model<'m, 'd>(
         accepted_draft_tokens: accepted_draft,
         draft_rounds,
         hit_token_cap: params.hit_token_cap(generated),
+        hit_context_cap: context_full,
         ..Default::default()
     })
 }
@@ -3768,6 +3817,7 @@ fn generate_speculative(
     let mut draft_pause = 0usize;
     // Zero means "until the model stops"; the context length is the real bound.
     let cap = params.token_cap();
+    let mut context_full = false;
 
     // Every committed token, searched for repeats. `next` is deliberately kept
     // out of it: `ngram_simple_draft` appends the sampled token to the pattern.
@@ -3794,6 +3844,7 @@ fn generate_speculative(
         // to put the token that comes next.
         let room = (n_ctx as i32 - n_past - 1).max(0) as usize;
         if room == 0 {
+            context_full = true;
             break;
         }
 
@@ -3964,6 +4015,7 @@ fn generate_speculative(
         accepted_draft_tokens: accepted_draft,
         draft_rounds,
         hit_token_cap: params.hit_token_cap(generated),
+        hit_context_cap: context_full,
         ..Default::default()
     })
 }
