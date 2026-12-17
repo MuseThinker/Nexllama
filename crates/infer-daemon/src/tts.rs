@@ -145,7 +145,7 @@ impl TtsWorker {
             .arg("-ngl")
             .arg(cfg.n_gpu_layers.to_string())
             .arg("-c")
-            .arg((if cfg.n_ctx == 0 { 4096 } else { cfg.n_ctx }).to_string())
+            .arg(infer_core::fit::TTS_CTX.to_string())
             .arg("-b")
             .arg(cfg.n_batch.max(1).to_string())
             .arg("-ub")

@@ -1275,7 +1275,11 @@ fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {
     // bundle is what it is: look beside the checkpoint, and file it as speech
     // either way.
     let audio_beside = audio_projector_beside(&cfg.model_path);
-    let class_name = if audio_beside.is_some() {
+    let audio_only_projector = cfg
+        .mmproj
+        .as_deref()
+        .is_some_and(|p| crate::mmproj_has_audio(p) && !crate::mmproj_has_vision(p));
+    let class_name = if audio_beside.is_some() || audio_only_projector {
         "asr"
     } else {
         class.as_str()

@@ -1779,6 +1779,14 @@ async fn load(
         }
         drop_inherited_mtp(&mut cfg, asked_mtp);
     }
+    // An explicit `n_ctx` is a chat/model knob. Embedding, rerank, ASR and TTS
+    // contexts are chosen from their own class (and kept at a small ceiling);
+    // the advanced panel's chat context must not inflate them. `context_class_of`
+    // files an LLM paired with an audio-only projector as ASR.
+    let ctx_class = infer_core::context_class_of(Path::new(&req.model), cfg.mmproj.as_deref());
+    if ctx_class != "llm" {
+        cfg.n_ctx = 0;
+    }
     let n_gpu_layers = cfg.n_gpu_layers;
     let load_mtp = cfg.load_mtp;
 
@@ -1946,7 +1954,7 @@ async fn load(
         let hardware = infer_core::hwprofile::probe()
             .map_err(|e| ApiError::Model(format!("could not read this machine's memory: {e}")))?;
         cfg.n_ctx = infer_core::fit::auto_ctx_kv(
-            inbound_class,
+            ctx_class,
             infer_core::fit::train_ctx(std::path::Path::new(&req.model)),
             infer_core::fit::ModelFootprint::of(std::path::Path::new(&req.model)),
             &hardware,
@@ -1955,7 +1963,7 @@ async fn load(
         notes.push(format!(
             "context sized to {} tokens automatically ({} model, {} of video memory)",
             cfg.n_ctx,
-            inbound_class,
+            ctx_class,
             hardware
                 .gpus
                 .iter()
@@ -1964,7 +1972,7 @@ async fn load(
                 .map(|mb| format!("{} MiB", mb))
                 .unwrap_or_else(|| "no dedicated".to_string()),
         ));
-        if cfg.n_ctx <= infer_core::fit::MIN_CTX {
+        if ctx_class == "llm" && cfg.n_ctx <= infer_core::fit::MIN_CTX {
             notes.push(
                 "that is the smallest automatic context: the model and what travels with it take \
                  nearly the whole card, so replies will be cut off mid-sentence once the \
@@ -2280,10 +2288,13 @@ fn auto_mmproj(weights: &Path) -> Option<std::path::PathBuf> {
 async fn register_speech(
     state: AppState,
     req: LoadRequest,
-    cfg: LoadConfig,
+    mut cfg: LoadConfig,
     id: String,
     n_gpu_layers: u32,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    // Speech synthesis has a fixed small context; an explicit chat context
+    // (the advanced panel) must not inflate the worker.
+    cfg.n_ctx = infer_core::fit::TTS_CTX;
     let weights = cfg.model_path.clone();
     let mut notes: Vec<String> = Vec::new();
     let mmproj = match cfg.mmproj.clone() {
@@ -2778,6 +2789,8 @@ async fn speech(
             .arg(&out)
             .arg("-ngl")
             .arg(n_gpu_layers.to_string())
+            .arg("-c")
+            .arg(infer_core::fit::TTS_CTX.to_string())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());

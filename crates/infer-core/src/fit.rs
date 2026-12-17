@@ -100,6 +100,21 @@ pub const DEFAULT_AUTO_CTX: u32 = 8192;
 /// than refusing to load.
 pub const MIN_CTX: u32 = 2048;
 
+/// Context speech synthesis is built with, regardless of the chat settings.
+///
+/// A TTS bundle turns text plus reference audio into waveform frames; it never
+/// needs a chat-sized context, and the advanced panel's context value must not
+/// hand it one.
+pub const TTS_CTX: u32 = 4096;
+
+/// Ceiling for encoder and speech-recognition contexts.
+///
+/// Embedding, rerank and ASR models take a whole sequence at a time and their
+/// own limits are small (typically 512-8192). The KV cache is not what a
+/// machine runs out of for them, so they get their own limit, capped well
+/// below the chat ladder.
+const ENCODER_CAP: u32 = 8192;
+
 /// What a checkpoint costs before a single token of context is allocated.
 ///
 /// Two facts, both read from the file: the weights, which occupy device memory
@@ -233,12 +248,16 @@ pub fn from_size(bytes: u64, hardware: HardwareProfile) -> FitReport {
 /// not, and an unmeasured model is still allowed to load.
 pub fn fit_unmeasured(path: &Path, n_ctx: u32, reason: &str) -> Result<FitReport> {
     let hardware = probe()?;
+    let class = crate::context_class_of(path, None);
+    // Advanced context is a chat knob. Encoders and speech have their own
+    // small limits, so an explicit value must not inflate them.
+    let n_ctx = if class == "llm" { n_ctx } else { 0 };
     // The same answer a load makes, rather than the training length alone: a
     // 33 GB checkpoint on a 48 GB card is not offered 64k of cache, because the
     // weights leave nowhere near that much room.
     let suggested_ctx = if n_ctx == 0 {
         Some(auto_ctx(
-            crate::model_class_of(path),
+            class,
             train_ctx(path),
             ModelFootprint::of(path),
             &hardware,
@@ -259,6 +278,10 @@ pub fn fit_unmeasured(path: &Path, n_ctx: u32, reason: &str) -> Result<FitReport
 /// A model that simply does not fit is a successful call with `fits: false`.
 pub fn fit(path: &Path, n_ctx: u32) -> Result<FitReport> {
     let hardware = probe()?;
+    let class = crate::context_class_of(path, None);
+    // Advanced context is a chat knob. Encoders and speech have their own
+    // small limits, so an explicit value must not inflate them.
+    let n_ctx = if class == "llm" { n_ctx } else { 0 };
 
     // Held for the duration: both helpers read the checkpoint with `no_alloc`,
     // which still needs a live backend.
@@ -268,12 +291,7 @@ pub fn fit(path: &Path, n_ctx: u32) -> Result<FitReport> {
     // the model was trained for, capped. This is the ceiling the KV cache is
     // sized against; llama.cpp then reports the largest context that fits.
     let target = if n_ctx == 0 {
-        auto_ctx(
-            crate::model_class_of(path),
-            train_ctx(path),
-            ModelFootprint::of(path),
-            &hardware,
-        )
+        auto_ctx(class, train_ctx(path), ModelFootprint::of(path), &hardware)
     } else {
         n_ctx
     };
@@ -318,7 +336,12 @@ pub fn fit(path: &Path, n_ctx: u32) -> Result<FitReport> {
                 format!("could not measure {}: {e}", path.display()),
                 hardware,
             );
-            report.suggested_ctx = train_ctx(path).map(|c| c.clamp(MIN_CTX, AUTO_CTX_CAP));
+            let cap = match class {
+                "tts" => TTS_CTX,
+                "llm" => AUTO_CTX_CAP,
+                _ => ENCODER_CAP,
+            };
+            report.suggested_ctx = train_ctx(path).map(|c| c.clamp(MIN_CTX, cap));
             return Ok(report);
         }
     };
@@ -399,9 +422,10 @@ pub fn train_ctx(path: &Path) -> Option<u32> {
 /// have used. Coarse steps also make the number predictable, which matters more
 /// than optimality for something the user never asked to configure.
 ///
-/// Encoders are not on the ladder at all. An embedding or rerank model is given
-/// whole sequences, its own limit is small (typically 512–8192), and its KV
-/// cache is not what a machine runs out of — so it gets its own limit, capped.
+/// Encoders and speech are not on the ladder at all. An embedding, rerank or
+/// speech-recognition model is given whole sequences, its own limit is small
+/// (typically 512–8192), and its KV cache is not what a machine runs out of —
+/// so it gets its own limit, capped. Speech synthesis is fixed at [`TTS_CTX`].
 ///
 /// The ladder sets a ceiling from the device's *size*, and `footprint` lowers it
 /// to what the *model* leaves behind. The second part matters: the ladder assumes
@@ -415,9 +439,10 @@ pub fn auto_ctx(
     footprint: ModelFootprint,
     hardware: &HardwareProfile,
 ) -> u32 {
-    const ENCODER_CAP: u32 = 8192;
-
     let stated = train_ctx.unwrap_or(AUTO_CTX_CAP).max(MIN_CTX);
+    if class == "tts" {
+        return stated.min(TTS_CTX);
+    }
     if class != "llm" {
         return stated.min(ENCODER_CAP);
     }
@@ -788,6 +813,23 @@ mod tests {
             auto_ctx("rerank", Some(1_000_000), UNKNOWN, &machine(96 * 1024)),
             8_192
         );
+    }
+
+    #[test]
+    fn automatic_context_for_speech_stays_small() {
+        // An ASR bundle's weights are an LLM, but transcription never needs the
+        // chat ladder's 32k/64k. It keeps the encoder ceiling.
+        assert_eq!(
+            auto_ctx("asr", Some(1_048_576), UNKNOWN, &machine(96 * 1024)),
+            8_192
+        );
+        // Speech synthesis is fixed at its own small context, even on a big
+        // card and even when the bundled text model claims a long limit.
+        assert_eq!(
+            auto_ctx("tts", Some(1_048_576), UNKNOWN, &machine(96 * 1024)),
+            TTS_CTX
+        );
+        assert_eq!(auto_ctx("tts", None, UNKNOWN, &machine(24 * 1024)), TTS_CTX);
     }
 
     #[test]

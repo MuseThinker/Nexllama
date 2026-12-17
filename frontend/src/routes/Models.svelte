@@ -391,11 +391,25 @@ async function loadLocal() {
   }
 }
 
-function loadBody(path) {
+// Embedding, rerank, ASR and TTS pick their own small context on the daemon.
+// The advanced panel's chat context must not be sent for them or shown as a
+// pending change on their loaded rows.
+function selfSizedContext(kind) {
+  return kind === 'asr' || kind === 'tts' || kind === 'embedding' || kind === 'rerank';
+}
+
+function loadedKind(m) {
+  const cls = m.info?.model_class;
+  if (cls === 'tts' || cls === 'embedding' || cls === 'rerank' || cls === 'asr') return cls;
+  if (m.info?.audio && !m.info?.vision) return 'asr';
+  return m.info?.vision ? 'vision' : 'llm';
+}
+
+function loadBody(path, kind) {
   return {
     model: path,
     n_gpu_layers: Number(adv.nGpuLayers),
-    n_ctx: Number(adv.nCtx),
+    n_ctx: selfSizedContext(kind) ? 0 : Number(adv.nCtx),
     n_batch: Number(adv.nBatch),
     n_ubatch: Number(adv.nUbatch),
     main_gpu: Number(adv.mainGpu),
@@ -426,7 +440,10 @@ async function checkFit(b) {
   error = '';
   try {
     await ensureDaemon();
-    const r = await daemon.fit({ model: b.main, n_ctx: Number(adv.nCtx) });
+    const r = await daemon.fit({
+      model: b.main,
+      n_ctx: selfSizedContext(b.kind) ? 0 : Number(adv.nCtx),
+    });
     fitReport = { path: b.main, ...r };
   } catch (e) {
     error = describeError(e);
@@ -456,7 +473,7 @@ async function loadBundle(b) {
   const before = await daemon.health().catch(() => null);
   try {
     await ensureDaemon();
-    const body = loadBody(b.main);
+    const body = loadBody(b.main, b.kind);
     if (b.projector) body.mmproj = b.projector;
     if ((drafter[b.name] ?? 'auto') === 'none') {
       // Load the model alone: no head, no side file.
@@ -545,8 +562,9 @@ function pendingLoadChanges(m) {
   const out = [];
   for (const [ui, key, norm] of LOAD_FIELDS) {
     // 0 asks the daemon to size the context, so the value it resolved to is
-    // not something the user changed.
-    if (ui === 'nCtx' && !Number(adv.nCtx)) continue;
+    // not something the user changed. Encoders and speech are self-sized, so
+    // the chat context never applies to them.
+    if (ui === 'nCtx' && (!Number(adv.nCtx) || selfSizedContext(loadedKind(m)))) continue;
     const mine = norm(adv[ui]);
     const theirs = cfg[key];
     const differs =
@@ -567,6 +585,7 @@ function reloadModel(m) {
     projector: m.mmproj ?? null,
     draft: m.draft_model ?? null,
     mtp: m.info?.mtp === true,
+    kind: loadedKind(m),
   });
 }
 

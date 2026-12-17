@@ -67,6 +67,30 @@ pub fn mmproj_has_vision(path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
+/// The class that decides an automatic context size.
+///
+/// A speech-recognition bundle's text weights are an ordinary LLM; the
+/// audio-only projector that travels with them is what makes the pair an ASR
+/// model. Sizing it on the LLM ladder would hand a transcription model 32k-64k
+/// of KV cache it never fills. Embedding, rerank and TTS keep their own class.
+pub fn context_class_of(path: &std::path::Path, mmproj: Option<&std::path::Path>) -> &'static str {
+    let class = model_class_of(path);
+    if class != "llm" {
+        return class;
+    }
+    let audio_only = match mmproj {
+        Some(projector) => mmproj_has_audio(projector) && !mmproj_has_vision(projector),
+        None => audio_projector_beside(path)
+            .as_deref()
+            .is_some_and(|projector| mmproj_has_audio(projector) && !mmproj_has_vision(projector)),
+    };
+    if audio_only {
+        "asr"
+    } else {
+        "llm"
+    }
+}
+
 /// Transformer layer count, when the GGUF header states it.
 pub fn layer_count(path: &std::path::Path) -> Option<u32> {
     gguf_probe::probe(path)
