@@ -3,7 +3,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -130,6 +130,13 @@ pub struct LoadConfig {
     pub main_gpu: i32,
     /// Context size. 0 = the model's training context.
     pub n_ctx: u32,
+    /// Concurrent slot count for embedding and rerank models.
+    ///
+    /// Each slot owns a context over the same loaded weights, so several
+    /// requests are encoded at once without duplicating the model. Ignored for
+    /// chat, speech recognition and speech synthesis.
+    #[serde(default = "default_parallel_slots")]
+    pub n_parallel: u32,
     /// Logical batch size.
     pub n_batch: u32,
     /// Physical (micro) batch size.
@@ -247,6 +254,10 @@ fn default_cache_mb() -> u32 {
     512
 }
 
+fn default_parallel_slots() -> u32 {
+    1
+}
+
 impl LoadConfig {
     pub fn new(model_path: impl Into<PathBuf>) -> Self {
         Self {
@@ -256,6 +267,7 @@ impl LoadConfig {
             moe_cache_mib: 0,
             main_gpu: 0,
             n_ctx: 4096,
+            n_parallel: 1,
             n_batch: 2048,
             n_ubatch: 512,
             n_threads: None,
@@ -1094,9 +1106,29 @@ impl Engine {
         let (ready_tx, ready_rx) = mpsc::channel::<LoadEvent>();
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
 
-        let join = thread::Builder::new()
-            .name("infer-core".into())
-            .spawn(move || worker(cfg, ready_tx, cmd_rx))?;
+        // Encoders get a small pool of context workers sharing one copy of the
+        // weights. One slot is still the plain single-worker path, so a
+        // single-slot configuration and chat/ASR/TTS are unchanged.
+        let class = gguf_probe::probe(&cfg.model_path)
+            .ok()
+            .map(|probed| probed.classify());
+        let slots = cfg.n_parallel.clamp(1, 32) as usize;
+        let pooled = matches!(
+            class,
+            Some(gguf_probe::ModelClass::Embedding | gguf_probe::ModelClass::Rerank)
+        ) && slots > 1;
+        let name = if pooled {
+            "infer-encoder"
+        } else {
+            "infer-core"
+        };
+        let join = thread::Builder::new().name(name.into()).spawn(move || {
+            if pooled {
+                encoder_pool_worker(cfg, ready_tx, cmd_rx, slots);
+            } else {
+                worker(cfg, ready_tx, cmd_rx);
+            }
+        })?;
 
         let mut on_progress = on_progress;
         let info = loop {
@@ -1209,6 +1241,344 @@ pub(crate) fn global_backend() -> Result<&'static LlamaBackend> {
     let backend = LlamaBackend::init().map_err(|e| InferError::Backend(format!("{e:?}")))?;
     let _ = BACKEND.set(backend);
     Ok(BACKEND.get().expect("backend just initialized"))
+}
+
+/// Context parameters for an encoder/reranker slot.
+///
+/// Mirrors the non-LLM branch of `worker`'s context builder: embeddings on and
+/// a micro-batch large enough to hold any sequence the context accepts.
+fn encoder_ctx_params(
+    cfg: &LoadConfig,
+    flash: LlamaFlashAttnType,
+    pooling: Option<LlamaPoolingType>,
+) -> LlamaContextParams {
+    let mut ctx_params = LlamaContextParams::default()
+        .with_n_ctx(NonZeroU32::new(cfg.n_ctx))
+        .with_n_batch(cfg.n_batch)
+        .with_n_ubatch(crate::encoder_ubatch(cfg.n_ubatch, cfg.n_ctx))
+        .with_flash_attn_type(flash)
+        .with_offload_kqv(cfg.offload_kqv)
+        .with_embeddings(true);
+    if !matches!(flash, LlamaFlashAttnType::Disabled) {
+        if cfg.cache_type_k == KvCacheType::Q8_0 {
+            ctx_params = ctx_params.with_cache_type_k(llama_cpp_4::quantize::GgmlType::Q8_0);
+        }
+        if cfg.cache_type_v == KvCacheType::Q8_0 {
+            ctx_params = ctx_params.with_cache_type_v(llama_cpp_4::quantize::GgmlType::Q8_0);
+        }
+    }
+    if let Some(p) = pooling {
+        ctx_params = ctx_params.with_pooling_type(p);
+    }
+    if cfg.rope_freq_base > 0.0 {
+        ctx_params = ctx_params.with_rope_freq_base(cfg.rope_freq_base);
+    }
+    if cfg.rope_freq_scale > 0.0 {
+        ctx_params = ctx_params.with_rope_freq_scale(cfg.rope_freq_scale);
+    }
+    if let Some(t) = cfg.n_threads {
+        ctx_params = ctx_params.with_n_threads(t);
+    }
+    if let Some(t) = cfg.n_threads_batch.or(cfg.n_threads) {
+        ctx_params = ctx_params.with_n_threads_batch(t);
+    }
+    ctx_params
+}
+
+/// One job of the encoder pool plus the waiters that serve it.
+type EncoderQueue = Arc<(Mutex<EncoderQueueState>, Condvar)>;
+
+struct EncoderQueueState {
+    jobs: std::collections::VecDeque<Command>,
+    shutdown: bool,
+}
+
+/// The per-slot loop for a pooled encoder: one lazily-created context, one thread.
+///
+/// The context is not created until this slot receives its first job. Sequential
+/// callers therefore use one slot and pay one context's memory; only concurrent
+/// requests wake the remaining slots and allocate their contexts.
+fn encoder_worker_loop(
+    model: Arc<LlamaModel>,
+    cfg: LoadConfig,
+    backend: &'static LlamaBackend,
+    flash: LlamaFlashAttnType,
+    pooling: Option<LlamaPoolingType>,
+    class: gguf_probe::ModelClass,
+    queue: EncoderQueue,
+) {
+    let mut ctx: Option<LlamaContext<'_>> = None;
+    loop {
+        let cmd = {
+            let (lock, cv) = &*queue;
+            let mut q = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while q.jobs.is_empty() && !q.shutdown {
+                q = cv
+                    .wait(q)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            match q.jobs.pop_front() {
+                Some(cmd) => cmd,
+                // Empty and shutting down.
+                None => break,
+            }
+        };
+
+        if !matches!(
+            cmd,
+            Command::Ping | Command::Shutdown | Command::Generate { .. }
+        ) && ctx.is_none()
+        {
+            match model.new_context(backend, encoder_ctx_params(&cfg, flash, pooling)) {
+                Ok(c) => ctx = Some(c),
+                Err(e) => {
+                    let message = format!("context: {e:?}");
+                    match cmd {
+                        Command::Embed { reply, .. } => {
+                            let _ = reply.send(Err(InferError::ModelLoad(message)));
+                        }
+                        Command::Rerank { reply, .. } => {
+                            let _ = reply.send(Err(InferError::ModelLoad(message)));
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match cmd {
+            Command::Ping | Command::Shutdown => {}
+            Command::Generate { reply, .. } => {
+                let _ = reply.send(GenEvent::Error(InferError::Unsupported {
+                    class: class.as_str().to_string(),
+                    what: "generate text; load a chat model (class llm)".into(),
+                }));
+            }
+            Command::Embed { texts, reply } => {
+                let result = if class != gguf_probe::ModelClass::Embedding {
+                    Err(InferError::Unsupported {
+                        class: class.as_str().to_string(),
+                        what: "produce embeddings; load an embedding model".into(),
+                    })
+                } else {
+                    run_embed(
+                        &model,
+                        ctx.as_mut().expect("encoder context was created"),
+                        &texts,
+                    )
+                };
+                let _ = reply.send(result);
+            }
+            Command::Rerank {
+                query,
+                documents,
+                reply,
+            } => {
+                let result = if class != gguf_probe::ModelClass::Rerank {
+                    Err(InferError::Unsupported {
+                        class: class.as_str().to_string(),
+                        what: "score documents; load a rerank model".into(),
+                    })
+                } else {
+                    run_rerank(
+                        &model,
+                        ctx.as_mut().expect("encoder context was created"),
+                        &query,
+                        &documents,
+                    )
+                };
+                let _ = reply.send(result);
+            }
+        }));
+        if let Err(payload) = outcome {
+            tracing::error!("encoder worker panicked: {}", panic_message(&payload));
+        }
+    }
+}
+
+/// Load one encoder/reranker and fan requests across `slots` contexts sharing
+/// the loaded weights.
+///
+/// The weights are loaded once; each slot creates its own small KV/compute
+/// context only when concurrency actually reaches it. One queue feeds all
+/// idle slots, so a request never waits behind a busy slot while another one
+/// is free.
+fn encoder_pool_worker(
+    cfg: LoadConfig,
+    ready: Sender<LoadEvent>,
+    rx: Receiver<Command>,
+    slots: usize,
+) {
+    let _ = ready.send(LoadEvent::Phase("initializing llama backend".into()));
+    let backend = match global_backend() {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = ready.send(LoadEvent::Error(format!("backend init: {e}")));
+            return;
+        }
+    };
+
+    let file = cfg
+        .model_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "model".to_string());
+    let _ = ready.send(LoadEvent::Phase(format!("loading model {file}")));
+    let model_params = LlamaModelParams::default()
+        .with_n_gpu_layers(cfg.n_gpu_layers)
+        .with_main_gpu(cfg.main_gpu)
+        .with_load_mode(cfg.load_mode.into())
+        .with_use_mlock(cfg.use_mlock)
+        .with_load_mtp(cfg.load_mtp || cfg.mtp_n_max > 0);
+    let model_params = if cfg.n_cpu_moe > 0 {
+        let patterns = cpu_expert_patterns(cfg.n_cpu_moe);
+        let buft = unsafe { llama_cpp_sys_4::ggml_backend_cpu_buffer_type() };
+        model_params.with_tensor_buft_overrides(&patterns, buft)
+    } else {
+        model_params
+    };
+    let model = match LlamaModel::load_from_file(backend, &cfg.model_path, &model_params) {
+        Ok(m) => Arc::new(m),
+        Err(e) => {
+            let _ = ready.send(LoadEvent::Error(format!("model load: {e:?}")));
+            return;
+        }
+    };
+
+    let _ = ready.send(LoadEvent::Phase("creating context".into()));
+    let probed = gguf_probe::probe(&cfg.model_path).ok();
+    let class = probed
+        .as_ref()
+        .map(gguf_probe::Probe::classify)
+        .unwrap_or(gguf_probe::ModelClass::Embedding);
+    if !matches!(
+        class,
+        gguf_probe::ModelClass::Embedding | gguf_probe::ModelClass::Rerank
+    ) {
+        let _ = ready.send(LoadEvent::Error(format!(
+            "the encoder pool cannot host a {} model",
+            class.as_str()
+        )));
+        return;
+    }
+    let flash = match cfg.flash_attn {
+        FlashAttn::Auto => LlamaFlashAttnType::Auto,
+        FlashAttn::On => LlamaFlashAttnType::Enabled,
+        FlashAttn::Off => LlamaFlashAttnType::Disabled,
+    };
+    let mut pooling = match class {
+        gguf_probe::ModelClass::Rerank => Some(LlamaPoolingType::Rank),
+        _ => None,
+    };
+    let mut probe_ctx = match model.new_context(backend, encoder_ctx_params(&cfg, flash, pooling)) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = ready.send(LoadEvent::Error(format!("context: {e:?}")));
+            return;
+        }
+    };
+    if class == gguf_probe::ModelClass::Embedding
+        && probe_ctx.pooling_type() == LlamaPoolingType::None
+    {
+        let _ = ready.send(LoadEvent::Phase(
+            "model declares no pooling type; falling back to mean".into(),
+        ));
+        drop(probe_ctx);
+        pooling = Some(LlamaPoolingType::Mean);
+        probe_ctx = match model.new_context(backend, encoder_ctx_params(&cfg, flash, pooling)) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = ready.send(LoadEvent::Error(format!("context: {e:?}")));
+                return;
+            }
+        };
+    }
+    let info = EngineInfo {
+        model_path: Some(cfg.model_path.clone()),
+        description: model.desc(256).unwrap_or_default(),
+        n_ctx: probe_ctx.n_ctx(),
+        n_ctx_train: model.n_ctx_train(),
+        n_layer: model.n_layer(),
+        n_vocab: model.n_vocab(),
+        n_params: model.n_params(),
+        model_size: model.model_size(),
+        ftype: model.ftype().map(|f| format!("{f:?}")),
+        vision: false,
+        audio: false,
+        mmproj_path: cfg.mmproj.clone(),
+        model_class: class.as_str().to_string(),
+        n_embd: sequence_floats(&model, probe_ctx.pooling_type()) as i32,
+        pooling: format!("{:?}", probe_ctx.pooling_type()).to_ascii_lowercase(),
+        mtp: probed.as_ref().is_some_and(gguf_probe::Probe::has_mtp),
+        draft_error: None,
+    };
+    drop(probe_ctx);
+
+    let queue: EncoderQueue = Arc::new((
+        Mutex::new(EncoderQueueState {
+            jobs: std::collections::VecDeque::new(),
+            shutdown: false,
+        }),
+        Condvar::new(),
+    ));
+    let mut joins: Vec<JoinHandle<()>> = Vec::with_capacity(slots);
+    for index in 0..slots {
+        let model = Arc::clone(&model);
+        let cfg = cfg.clone();
+        let queue = Arc::clone(&queue);
+        match thread::Builder::new()
+            .name(format!("infer-encoder-{index}"))
+            .spawn(move || {
+                encoder_worker_loop(model, cfg, backend, flash, pooling, class, queue);
+            }) {
+            Ok(join) => joins.push(join),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not start an encoder slot; using fewer slots");
+                break;
+            }
+        }
+    }
+    if joins.is_empty() {
+        let _ = ready.send(LoadEvent::Error("could not start any encoder slot".into()));
+        return;
+    }
+    let _ = ready.send(LoadEvent::Ready(info));
+
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            Command::Ping => {}
+            Command::Shutdown => break,
+            Command::Generate { reply, .. } => {
+                let _ = reply.send(GenEvent::Error(InferError::Unsupported {
+                    class: class.as_str().to_string(),
+                    what: "generate text; load a chat model (class llm)".into(),
+                }));
+            }
+            job => {
+                let (lock, cv) = &*queue;
+                let mut q = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                q.jobs.push_back(job);
+                cv.notify_one();
+            }
+        }
+    }
+
+    {
+        let (lock, cv) = &*queue;
+        let mut q = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.shutdown = true;
+        cv.notify_all();
+    }
+    for join in joins {
+        let _ = join.join();
+    }
 }
 
 fn worker(cfg: LoadConfig, ready: Sender<LoadEvent>, rx: Receiver<Command>) {

@@ -1053,14 +1053,16 @@ fn try_spawn_backend(
     {
         if let Some(server) = server_exe(&bin, settings) {
             cmd.arg("--server-exe").arg(server);
-            let parallel = settings
-                .get("serverParallel")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(4)
-                .clamp(1, 32);
-            cmd.arg("--server-parallel").arg(parallel.to_string());
         }
     }
+    // Always pass the slot count: in server mode it is the chat pool, and in
+    // ordinary mode it sizes the embedding/rerank context pool.
+    let parallel = settings
+        .get("serverParallel")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(4)
+        .clamp(1, 32);
+    cmd.arg("--server-parallel").arg(parallel.to_string());
     if let Some(dir) = workdir {
         cmd.current_dir(dir);
     }

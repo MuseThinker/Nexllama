@@ -332,6 +332,8 @@ const dict = {
     'settings.serverModeHint':
       '让服务托管一个 llama-server，用多个槽位同时服务多人。需要 llama-server.exe；改完需重启服务。',
     'settings.serverParallel': '并发槽位',
+    'settings.serverParallelHint':
+      '同时用于聊天服务器槽位和 embedding / rerank 的并发上下文池（普通模式也生效）。',
     'settings.serverExe': 'llama-server 路径',
     'settings.serverModeNote':
       '槽位越多，每人分到的速度越低、总吞吐越高。本机 24 GB 卡实测四个槽位是平衡点（见 docs/benchmarks/concurrency.md）。',
@@ -339,6 +341,8 @@ const dict = {
     'settings.serverModeHint':
       'Host a llama-server and serve several people from multiple slots. Needs llama-server.exe; restart the service after changing this.',
     'settings.serverParallel': 'Concurrent slots',
+    'settings.serverParallelHint':
+      'Sizes both the chat server slots and the embedding/rerank context pool (also applies in ordinary mode).',
     'settings.serverExe': 'llama-server path',
     'settings.serverModeNote':
       'More slots means a slower reply each and more throughput overall. On a 24 GB card four slots is the balance point (see docs/benchmarks/concurrency.md).',

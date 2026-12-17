@@ -549,15 +549,16 @@ onMount(() => {
       </label>
     {/if}
     <p class="muted">{$t('settings.hfHint')}</p>
+    <label class="field">
+      <span>{$t('settings.serverParallel')}</span>
+      <input type="number" min="1" max="32" bind:value={settings.serverParallel} />
+    </label>
+    <p class="muted">{$t('settings.serverParallelHint')}</p>
     <label class="checkline" title={$t('settings.serverModeHint')}>
       <input type="checkbox" bind:checked={settings.serverMode} />
       <span>{$t('settings.serverMode')}</span>
     </label>
     {#if settings.serverMode}
-      <label class="field">
-        <span>{$t('settings.serverParallel')}</span>
-        <input type="number" min="1" max="32" bind:value={settings.serverParallel} />
-      </label>
       <label class="field">
         <span>{$t('settings.serverExe')}</span>
         <input

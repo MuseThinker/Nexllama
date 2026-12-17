@@ -74,13 +74,17 @@ hosts itself:
   backends, in `backends/<backend>/server/`; the setting still takes a path for a
   build of your own. When neither is found the page says so and the switch has no
   effect.
-- **Concurrent slots** is `--parallel`. The context setting is the whole pool,
-  so each conversation gets it divided by the slot count.
-- The switch applies on the next daemon start, so restart the service after
+- Conversation slots use `--parallel`. In server mode the context setting is
+  the whole pool, so each chat conversation gets it divided by the slot count.
+  The switch applies on the next daemon start, so restart the service after
   changing it. Loading a model then starts the server, and `/admin/status` lists
   it with its port and slot count; unloading stops it and frees the card.
-- Loading a speech, embedding or reranking model is refused while server mode is
-  on: one `llama-server` serves one chat model at a time.
+- Server mode moves only chat generation to `llama-server`; embedding, rerank,
+  ASR and TTS stay on the daemon and can be loaded beside the hosted chat model.
+- Embedding and rerank models are concurrent in ordinary mode as well: each
+  loaded encoder gets a pool of contexts sharing one copy of the weights, sized
+  by the same concurrent-slots setting (default 4). ASR and TTS remain
+  serialised.
 
 ## Reproducing it
 

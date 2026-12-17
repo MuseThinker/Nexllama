@@ -311,6 +311,24 @@ async fn ollama_tags(State(state): State<AppState>) -> Json<serde_json::Value> {
             "details": { "family": "speech synthesis", "parameter_size": "", "quantization_level": null, "class": "tts" },
         })
     }));
+    drop(guard);
+    {
+        let mut server = state.server.lock().await;
+        if let Some(p) = server.as_mut() {
+            if p.is_alive() {
+                models.push(json!({
+                    "name": p.model_id,
+                    "model": p.model_id,
+                    "size": std::fs::metadata(&p.model_path).map(|m| m.len()).unwrap_or(0),
+                    "digest": "",
+                    "modified_at": "",
+                    "details": { "family": "llama-server", "parameter_size": "", "quantization_level": null, "class": "llm" },
+                }));
+            } else {
+                *server = None;
+            }
+        }
+    }
     Json(json!({ "models": models }))
 }
 
@@ -1225,6 +1243,24 @@ async fn list_models(State(state): State<AppState>) -> Json<serde_json::Value> {
         })
     }));
     drop(guard);
+    // A chat model hosted by llama-server still belongs in the model list.
+    {
+        let mut server = state.server.lock().await;
+        if let Some(p) = server.as_mut() {
+            if p.is_alive() {
+                let entry = server_entry(p);
+                data.push(json!({
+                    "id": entry["id"],
+                    "object": "model",
+                    "path": entry["path"],
+                    "info": entry["info"],
+                    "loaded": true,
+                }));
+            } else {
+                *server = None;
+            }
+        }
+    }
     // Cloud providers, snapped so the alias list can describe them too.
     let providers: Vec<cloud::Provider> = state.cloud.read().map(|p| p.clone()).unwrap_or_default();
     // The `auto` alias, listed after the concrete names while it is enabled, so
@@ -1787,6 +1823,10 @@ async fn load(
     if ctx_class != "llm" {
         cfg.n_ctx = 0;
     }
+    // Embedding and rerank run in a pool of contexts sharing one copy of the
+    // weights, sized by the same slot setting as the chat server. The pool is
+    // used in ordinary mode and beside a hosted chat server alike.
+    cfg.n_parallel = state.server_parallel.clamp(1, 32);
     let n_gpu_layers = cfg.n_gpu_layers;
     let load_mtp = cfg.load_mtp;
 
@@ -1843,37 +1883,40 @@ async fn load(
         let _ = tokio::task::spawn_blocking(move || drop(old)).await;
     }
 
-    // Server mode: this daemon hosts a llama-server instead of decoding here.
-    // Same request and the same response shape, so the UI needs no second path.
-    if let Some(exe) = state.server_exe.clone() {
-        if inbound_class != "llm" {
-            return Err(ApiError::BadRequest(
-                "server mode serves one chat model at a time; stop it before loading a speech, \
-                 embedding or reranking model"
-                    .into(),
-            ));
+    // Server mode: a chat or vision model is hosted by a llama-server instead
+    // of decoding here. Same request and the same response shape, so the UI
+    // needs no second path. Embedding, rerank, speech and TTS stay on this
+    // daemon's own paths, so they can be loaded beside the hosted chat server.
+    if ctx_class == "llm" {
+        if let Some(exe) = state.server_exe.clone() {
+            let port = free_port()?;
+            let proc = crate::server_mode::ServerProc::spawn(
+                &exe,
+                &cfg,
+                id.clone(),
+                port,
+                state.server_parallel,
+            )
+            .await
+            .map_err(ApiError::Model)?;
+            let entry = server_entry(&proc);
+            *state.server.lock().await = Some(proc);
+            {
+                let mut guard = state.inner.lock().await;
+                if req.set_default.unwrap_or(false) || guard.default_model.is_none() {
+                    guard.default_model = Some(id.clone());
+                }
+            }
+            return Ok(Json(json!({
+                "status": "ok",
+                "id": id,
+                "info": entry["info"],
+                "notes": notes,
+                // The port and slot count, not the whole model entry: the app reads
+                // this to show where the server is listening.
+                "server": entry["server"],
+            })));
         }
-        let port = free_port()?;
-        let proc = crate::server_mode::ServerProc::spawn(
-            &exe,
-            &cfg,
-            id.clone(),
-            port,
-            state.server_parallel,
-        )
-        .await
-        .map_err(ApiError::Model)?;
-        let entry = server_entry(&proc);
-        *state.server.lock().await = Some(proc);
-        return Ok(Json(json!({
-            "status": "ok",
-            "id": id,
-            "info": entry["info"],
-            "notes": notes,
-            // The port and slot count, not the whole model entry: the app reads
-            // this to show where the server is listening.
-            "server": entry["server"],
-        })));
     }
 
     // Measured before anything is displaced: refusing a load must not cost the
@@ -4395,7 +4438,7 @@ struct ServerStartRequest {
 /// The child is told to bind it; the window between this check and the bind is
 /// small, and the alternative — a fixed port — collides with whatever else the
 /// machine runs.
-fn free_port() -> Result<u16, ApiError> {
+pub(crate) fn free_port() -> Result<u16, ApiError> {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
         .map_err(|e| ApiError::Model(format!("could not reserve a port: {e}")))?;
     listener
@@ -4503,14 +4546,23 @@ async fn server_stop(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(json!({ "status": "ok", "stopped": stopped }))
 }
 
-/// Send `/v1/*` to the hosted server while one is running.
+/// Paths the hosted chat server answers.
 ///
-/// The daemon keeps its own admin surface, speech, and UI; only the inference
-/// endpoints move. Forwarding the raw request instead of re-serialising a typed
-/// one keeps every field a client sends — including ones this daemon does not
-/// model — intact.
+/// Only the chat/generation endpoints move. Embedding, rerank, speech, audio
+/// and model listing belong to this daemon, so a hosted chat model can run
+/// beside a resident embedder or reranker without swallowing their requests.
+fn is_server_chat_path(path: &str) -> bool {
+    matches!(path, "/v1/chat/completions" | "/v1/completions")
+}
+
+/// Send chat generation to the hosted server while one is running.
+///
+/// The daemon keeps its own admin surface, embedding/rerank, speech, and UI;
+/// only the inference endpoints move. Forwarding the raw request instead of
+/// re-serialising a typed one keeps every field a client sends — including
+/// ones this daemon does not model — intact.
 async fn forward_to_server(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    if !req.uri().path().starts_with("/v1/") {
+    if !is_server_chat_path(req.uri().path()) {
         return next.run(req).await;
     }
     let base = {

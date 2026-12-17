@@ -394,6 +394,7 @@ async fn main() -> anyhow::Result<()> {
             if ctx_class != "llm" {
                 cfg.n_ctx = 0;
             }
+            cfg.n_parallel = startup_state.server_parallel.clamp(1, 32);
             // An automatic context is sized here exactly as it is on `/admin/load`.
             // Zero must not reach llama.cpp: it reads 0 as "the model's own default",
             // which for a long-context checkpoint means the full 256k KV cache —
@@ -473,6 +474,48 @@ async fn main() -> anyhow::Result<()> {
                 }
                 tracing::info!(%id, "registered startup speech model");
                 continue;
+            }
+
+            // In server mode a startup chat/vision model is hosted by
+            // llama-server too, so a restart does not quietly drop back to the
+            // single-request engine.
+            if ctx_class == "llm" {
+                if let Some(exe) = startup_state.server_exe.clone() {
+                    let slot = startup_state.begin_load(&id);
+                    let port = match crate::http::free_port() {
+                        Ok(p) => p,
+                        Err(e) => {
+                            tracing::error!(%id, error = %e, "startup server could not reserve a port");
+                            continue;
+                        }
+                    };
+                    match crate::server_mode::ServerProc::spawn(
+                        &exe,
+                        &cfg,
+                        id.clone(),
+                        port,
+                        startup_state.server_parallel,
+                    )
+                    .await
+                    {
+                        Ok(proc) => {
+                            {
+                                let mut guard = startup_state.inner.lock().await;
+                                if first {
+                                    guard.default_model = Some(id.clone());
+                                    first = false;
+                                }
+                            }
+                            *startup_state.server.lock().await = Some(proc);
+                            tracing::info!(%id, "started startup llama-server");
+                        }
+                        Err(e) => {
+                            tracing::error!(%id, error = %e, "startup llama-server failed; serving without it");
+                        }
+                    }
+                    drop(slot);
+                    continue;
+                }
             }
 
             // The file name reaches the log; the full path does not. A log that
