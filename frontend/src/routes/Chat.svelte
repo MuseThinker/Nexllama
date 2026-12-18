@@ -424,12 +424,32 @@ async function send() {
       // token limit, and without showing it a cut-off reply reads as finished.
       const fin = ev?.choices?.[0]?.finish_reason;
       if (fin) messages[messages.length - 1].finish = fin;
+      const target = messages[messages.length - 1];
+      // llama-server puts a thinking model's chain of thought in a separate
+      // `reasoning_content` delta. Fold it into the same  thinking block the
+      // ordinary path emits, otherwise a thinking reply looks empty.
+      const reasoning = ev?.choices?.[0]?.delta?.reasoning_content;
+      if (reasoning) {
+        if (!target.reasoningOpen && !target.content.includes(THINK_OPEN)) {
+          target.content += THINK_OPEN;
+          target.reasoningOpen = true;
+        }
+        target.content += reasoning;
+      }
       const delta = ev?.choices?.[0]?.delta?.content;
       if (delta) {
+        if (target.reasoningOpen) {
+          target.content += THINK_CLOSE + '\n';
+          target.reasoningOpen = false;
+        }
         // `$state` proxies deeply, so writing through the object is enough.
         // Copying the whole array per token made a long reply cost O(n²) and
         // re-diffed the entire transcript on every token.
-        messages[messages.length - 1].content += delta;
+        target.content += delta;
+      }
+      if (fin && target.reasoningOpen) {
+        target.content += THINK_CLOSE;
+        target.reasoningOpen = false;
       }
     }
   } catch (e) {

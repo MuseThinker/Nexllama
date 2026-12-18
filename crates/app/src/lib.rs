@@ -1255,6 +1255,12 @@ fn try_spawn_backend(
     if settings.get("offloadKqv").and_then(|v| v.as_bool()) == Some(false) {
         cmd.arg("--no-offload-kqv");
     }
+    // Startup models should use the same reasoning default the Models page has
+    // stored; without it a thinking model writes its whole reply into
+    // reasoning_content and the chat looks empty in server mode.
+    if let Some(v) = settings.get("thinking").and_then(|v| v.as_bool()) {
+        cmd.arg("--thinking").arg(if v { "on" } else { "off" });
+    }
     if let Some(v) = settings.get("ropeFreqBase").and_then(|v| v.as_f64()) {
         if v > 0.0 {
             cmd.arg("--rope-freq-base").arg(v.to_string());
@@ -1413,10 +1419,20 @@ fn stop_child(state: &DaemonProc) -> Result<(), String> {
         *phase = Phase::Stopped;
     }
     match child {
-        Some(mut child) => child
-            .kill()
-            .and_then(|_| child.wait().map(|_| ()))
-            .map_err(|e| e.to_string()),
+        Some(mut child) => {
+            #[cfg(windows)]
+            {
+                // The daemon hosts llama-server as a child. Killing only the
+                // daemon leaves that child holding the port/card until the
+                // whole app exits, so a daemon restart then collides with it.
+                let pid = child.id();
+                let _ = hidden_command("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .status();
+            }
+            let _ = child.kill();
+            child.wait().map(|_| ()).map_err(|e| e.to_string())
+        }
         None => Ok(()),
     }
 }

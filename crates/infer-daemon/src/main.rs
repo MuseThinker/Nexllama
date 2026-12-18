@@ -211,6 +211,10 @@ struct Args {
     /// drafts keep working after a restart; without it the cache is in-memory.
     #[arg(long)]
     ngram_cache: Option<PathBuf>,
+
+    /// Default reasoning mode for startup models: on | off (default: model's own).
+    #[arg(long)]
+    thinking: Option<String>,
 }
 
 fn parse_load_mode(s: &str) -> LoadMode {
@@ -229,6 +233,14 @@ fn parse_flash(s: &str) -> FlashAttn {
         "on" | "enabled" => FlashAttn::On,
         "off" | "disabled" => FlashAttn::Off,
         _ => FlashAttn::Auto,
+    }
+}
+
+fn parse_thinking(s: &str) -> Option<bool> {
+    match s.to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "enabled" => Some(true),
+        "off" | "false" | "0" | "disabled" => Some(false),
+        _ => None,
     }
 }
 
@@ -293,6 +305,7 @@ async fn main() -> anyhow::Result<()> {
 
     let args = Args::parse();
     watch_parent();
+    let startup_thinking = args.thinking.as_deref().and_then(parse_thinking);
 
     let mut base = LoadConfig::new("");
     base.n_gpu_layers = args.n_gpu_layers;
@@ -350,9 +363,23 @@ async fn main() -> anyhow::Result<()> {
     let startup_mmproj = args.mmproj.clone();
     let startup_draft = args.draft_model.clone();
     let startup_draft_n_max = args.draft_n_max;
+    // Claim the load slots before the listener starts answering: a Load click
+    // arriving in the first moments used to race the not-yet-started startup
+    // task and start a second copy of the model on the same card.
+    let startup_slots: Vec<_> = startup_models
+        .iter()
+        .map(|model| {
+            let stem = Path::new(model)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("model");
+            state.begin_load(model_index::split_stem(stem))
+        })
+        .collect();
     let startup_state = state.clone();
     let startup_base = base.clone();
     let startup_load = async move {
+        let mut startup_slots = startup_slots;
         let mut first = true;
         for (i, model) in startup_models.iter().enumerate() {
             // Projector and draft file describe *this* model, so they are
@@ -428,6 +455,13 @@ async fn main() -> anyhow::Result<()> {
             // released each other, and a request naming either found the other
             // one gone.
             let id = model_index::split_stem(id).to_string();
+            let Some(slot) = startup_slots.get_mut(i).and_then(Option::take) else {
+                tracing::warn!(%id, "duplicate startup model; skipping");
+                continue;
+            };
+            // Serialise with `/admin/load` as well: two different checkpoints
+            // loading at once would size themselves against the same free VRAM.
+            let _one_load_at_a_time = startup_state.load_lock.lock().await;
             let n_gpu_layers = cfg.n_gpu_layers;
             let n_ctx = cfg.n_ctx;
             let load_mtp = cfg.load_mtp;
@@ -481,7 +515,6 @@ async fn main() -> anyhow::Result<()> {
             // single-request engine.
             if ctx_class == "llm" {
                 if let Some(exe) = startup_state.server_exe.clone() {
-                    let slot = startup_state.begin_load(&id);
                     let port = match crate::http::free_port() {
                         Ok(p) => p,
                         Err(e) => {
@@ -495,6 +528,7 @@ async fn main() -> anyhow::Result<()> {
                         id.clone(),
                         port,
                         startup_state.server_parallel,
+                        startup_thinking,
                     )
                     .await
                     {
@@ -528,10 +562,6 @@ async fn main() -> anyhow::Result<()> {
                 .and_then(|n| n.to_str())
                 .unwrap_or("none");
             tracing::info!(%id, %draft, "loading startup model");
-            // Claimed for the same reason `/admin/load` claims it: the port is
-            // already answering, so the app can see this model is coming up — and
-            // must not start a second copy of it on the same card while it does.
-            let slot = startup_state.begin_load(&id);
             // A startup model is a convenience, not a requirement: the file may have
             // been moved since it was configured, and a daemon that exits on that
             // leaves the UI unable to load anything else. Log it and keep serving —
@@ -570,7 +600,7 @@ async fn main() -> anyhow::Result<()> {
                     load_mtp,
                     mmproj,
                     draft_model,
-                    thinking: None,
+                    thinking: startup_thinking,
                     loras: Vec::new(),
                     in_flight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                     stats: std::sync::Arc::new(std::sync::Mutex::new(RuntimeStats::default())),

@@ -946,15 +946,36 @@ async fn await_loaded(state: &AppState, id: &str) -> Option<Json<serde_json::Val
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
-    let guard = state.inner.lock().await;
-    let loaded = guard.models.get(id)?;
-    Some(Json(json!({
-        "status": "ok",
-        "id": loaded.id,
-        "info": loaded.info,
-        "notes": ["a load of this model was already running; this is the copy it produced"],
-        "fit": serde_json::Value::Null,
-    })))
+    {
+        let guard = state.inner.lock().await;
+        if let Some(loaded) = guard.models.get(id) {
+            return Some(Json(json!({
+                "status": "ok",
+                "id": loaded.id,
+                "info": loaded.info,
+                "notes": ["a load of this model was already running; this is the copy it produced"],
+                "fit": serde_json::Value::Null,
+            })));
+        }
+    }
+    // A server-mode model lives in `state.server`, not in `models`. Returning
+    // None here used to make a Load click during startup spawn a second
+    // llama-server beside the first one, and the second died on VRAM.
+    let mut server = state.server.lock().await;
+    if let Some(p) = server.as_mut() {
+        if p.is_alive() && p.model_id == id {
+            let entry = server_entry(p);
+            return Some(Json(json!({
+                "status": "ok",
+                "id": id,
+                "info": entry["info"],
+                "notes": ["a load of this model was already running; this is the copy it produced"],
+                "server": entry["server"],
+                "fit": serde_json::Value::Null,
+            })));
+        }
+    }
+    None
 }
 
 async fn spawn_engine(cfg: LoadConfig, log_id: &str) -> Result<infer_core::Engine, InferError> {
@@ -1858,6 +1879,45 @@ async fn load(
         cfg.prefix_cache_max_mb = mb;
     }
 
+    // An automatic context (`n_ctx: 0`) is sized from the model's own limit and
+    // the device it will run on — see `fit::auto_ctx`. Not from the fitter: that
+    // would measure the checkpoint by loading it, which is both the reason a
+    // second model could not be held and a second full load on every cold start.
+    // The ladder needs nothing measured, and gives the same answer every time.
+    if cfg.n_ctx == 0 {
+        let hardware = infer_core::hwprofile::probe()
+            .map_err(|e| ApiError::Model(format!("could not read this machine's memory: {e}")))?;
+        cfg.n_ctx = infer_core::fit::auto_ctx_kv(
+            ctx_class,
+            infer_core::fit::train_ctx(std::path::Path::new(&req.model)),
+            infer_core::fit::ModelFootprint::of(std::path::Path::new(&req.model)),
+            &hardware,
+            cfg.cache_type_k == infer_core::KvCacheType::Q8_0,
+        );
+        notes.push(format!(
+            "context sized to {} tokens automatically ({} model, {} of video memory)",
+            cfg.n_ctx,
+            ctx_class,
+            hardware
+                .gpus
+                .iter()
+                .map(|g| g.vram_total_mb)
+                .max()
+                .map(|mb| format!("{} MiB", mb))
+                .unwrap_or_else(|| "no dedicated".to_string()),
+        ));
+        if ctx_class == "llm" && cfg.n_ctx <= infer_core::fit::MIN_CTX {
+            notes.push(
+                "that is the smallest automatic context: the model and what travels with it take \
+                 nearly the whole card, so replies will be cut off mid-sentence once the \
+                 conversation fills these tokens. Fewer layers on the GPU (or dropping the \
+                 vision projector) buys context back"
+                    .into(),
+            );
+        }
+    }
+    let n_ctx = cfg.n_ctx;
+
     // Replacing a resident model of the same id: free the old instance first.
     // Loading the new copy beside it needs both sets of weights on the device,
     // which a model that already fills the card cannot do — llama.cpp fails
@@ -1889,6 +1949,18 @@ async fn load(
     // daemon's own paths, so they can be loaded beside the hosted chat server.
     if ctx_class == "llm" {
         if let Some(exe) = state.server_exe.clone() {
+            // One hosted chat server at a time: free the old child before
+            // starting the replacement, or both would try to hold the card.
+            let previous = state.server.lock().await.take();
+            if let Some(old) = previous {
+                if old.model_id != id {
+                    notes.push(format!(
+                        "stopped the previous hosted chat model: {}",
+                        old.model_id
+                    ));
+                }
+                let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+            }
             let port = free_port()?;
             let proc = crate::server_mode::ServerProc::spawn(
                 &exe,
@@ -1896,6 +1968,7 @@ async fn load(
                 id.clone(),
                 port,
                 state.server_parallel,
+                req.thinking,
             )
             .await
             .map_err(ApiError::Model)?;
@@ -1987,45 +2060,6 @@ async fn load(
             notes.push(format!("warning: {}{hint}", fit.reason));
         }
     }
-
-    // An automatic context (`n_ctx: 0`) is sized from the model's own limit and
-    // the device it will run on — see `fit::auto_ctx`. Not from the fitter: that
-    // would measure the checkpoint by loading it, which is both the reason a
-    // second model could not be held and a second full load on every cold start.
-    // The ladder needs nothing measured, and gives the same answer every time.
-    if cfg.n_ctx == 0 {
-        let hardware = infer_core::hwprofile::probe()
-            .map_err(|e| ApiError::Model(format!("could not read this machine's memory: {e}")))?;
-        cfg.n_ctx = infer_core::fit::auto_ctx_kv(
-            ctx_class,
-            infer_core::fit::train_ctx(std::path::Path::new(&req.model)),
-            infer_core::fit::ModelFootprint::of(std::path::Path::new(&req.model)),
-            &hardware,
-            cfg.cache_type_k == infer_core::KvCacheType::Q8_0,
-        );
-        notes.push(format!(
-            "context sized to {} tokens automatically ({} model, {} of video memory)",
-            cfg.n_ctx,
-            ctx_class,
-            hardware
-                .gpus
-                .iter()
-                .map(|g| g.vram_total_mb)
-                .max()
-                .map(|mb| format!("{} MiB", mb))
-                .unwrap_or_else(|| "no dedicated".to_string()),
-        ));
-        if ctx_class == "llm" && cfg.n_ctx <= infer_core::fit::MIN_CTX {
-            notes.push(
-                "that is the smallest automatic context: the model and what travels with it take \
-                 nearly the whole card, so replies will be cut off mid-sentence once the \
-                 conversation fills these tokens. Fewer layers on the GPU (or dropping the \
-                 vision projector) buys context back"
-                    .into(),
-            );
-        }
-    }
-    let n_ctx = cfg.n_ctx;
 
     // Dense models that do not fit: offload only as many layers as the free
     // VRAM can hold. MoE models use the expert fallback below instead, because
@@ -4525,7 +4559,7 @@ async fn server_start(
         .unwrap_or("model")
         .to_string();
     let port = free_port()?;
-    let proc = crate::server_mode::ServerProc::spawn(&exe, &cfg, id.clone(), port, parallel)
+    let proc = crate::server_mode::ServerProc::spawn(&exe, &cfg, id.clone(), port, parallel, None)
         .await
         .map_err(ApiError::Model)?;
     let out = json!({

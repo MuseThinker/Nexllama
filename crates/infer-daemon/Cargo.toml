@@ -35,6 +35,14 @@ tower = { version = "0.5", features = ["util"] }
 # `getppid`, for the parent watchdog: there is no job object outside Windows.
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+# A kill-on-close job for the hosted llama-server, so it dies with the daemon.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
 [features]
 default = []
 cuda = ["infer-core/cuda"]

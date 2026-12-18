@@ -981,6 +981,10 @@ onMount(() => {
     loadLocal();
   }).then((f) => (un2 = f));
   refresh();
+  // Startup models load behind the listener, and a restart swaps the daemon
+  // underneath this page; poll like the Chat page so a model that appeared
+  // after the first status read still shows up in "Loaded".
+  const poll = setInterval(refresh, 3000);
   loadLocal();
   loadAdv();
   loadCloud();
@@ -999,6 +1003,7 @@ onMount(() => {
       .catch(() => (authors = []));
   }
   return () => {
+    clearInterval(poll);
     un1?.();
     un2?.();
     tune.job = null;
