@@ -295,7 +295,7 @@ const dict = {
     'update.installing': '正在更新…',
     'update.progress': '下载中 {percent}%',
     'update.failed': '更新失败：{error}',
-    'settings.network': '访问与鉴权',
+    'settings.network': '网络访问与鉴权',
     'settings.bindHost': '监听地址',
     'settings.bindLocal': '仅本机（127.0.0.1）',
     'settings.bindAll': '所有网卡（0.0.0.0）',
@@ -308,9 +308,6 @@ const dict = {
     'settings.localToken': '本机调用也校验令牌',
     'settings.localTokenHint':
       '默认令牌只保护网络：本机与 host.docker.internal 的调用不需要令牌。勾选后本机也必须带令牌。',
-    'settings.localToken': 'Require the token locally too',
-    'settings.localTokenHint':
-      'By default the token guards the network only: calls from this machine and from host.docker.internal do not need it. Tick this to require it there as well.',
     'settings.apiKeyHint':
       '客户端需带请求头 Authorization: Bearer <令牌>。留空则不校验；重新生成后，已连接的客户端需同步更新。',
     'settings.exposedNoKey':
@@ -318,45 +315,31 @@ const dict = {
     'settings.bindNeedsKey':
       '监听所有网卡（0.0.0.0）需要访问令牌。请先点「生成」创建令牌，再选择 0.0.0.0；当前仍保持 127.0.0.1。',
     'settings.exposedKey': '其他设备调用示例：',
+    'settings.downloads': '模型下载',
     'settings.hfSource': '模型下载源',
     'settings.hfAuto': '自动（官方优先，连不上就切镜像）',
     'settings.hfMirror': 'HF-Mirror（国内镜像）',
     'settings.hfUpstream': 'HuggingFace 官方',
     'settings.hfCustom': '自定义地址',
     'settings.hfEndpoint': '自定义地址',
-    'settings.serverNoExe':
-      '未找到 llama-server.exe：请确认后端目录下的 server 文件夹完整，或在上面填写路径。',
-    'settings.serverNoExe':
-      'No llama-server.exe found: check that the server folder beside the backend is intact, or set the path above.',
-    'settings.serverMode': '服务端模式（多人并发）',
+    'settings.hfHint':
+      '自动模式先连 huggingface.co，连不上或中途断开时改用 hf-mirror.com。如果官方能连但下载很慢，直接选 HF-Mirror。',
+    'settings.serving': '并发与推理引擎',
+    'settings.servingHint':
+      '默认关闭：聊天 / 视觉由 daemon 进程内单请求处理。开启后交给 llama-server 多槽位并发；embedding / rerank 无论是否开启都由 daemon 并发处理。修改后需重启服务。',
+    'settings.serverMode': '聊天并发托管（llama-server）',
     'settings.serverModeHint':
-      '让服务托管一个 llama-server，用多个槽位同时服务多人。需要 llama-server.exe；改完需重启服务。',
+      '把聊天 / 视觉生成交给 llama-server，用多个槽位同时服务多个请求。需要 llama-server.exe；修改后需重启服务。Embedding / rerank 始终并发，不受此开关影响。',
     'settings.serverParallel': '并发槽位',
     'settings.serverParallelHint':
       '同时用于聊天服务器槽位和 embedding / rerank 的并发上下文池（普通模式也生效）。',
-    'settings.serverExe': 'llama-server 路径',
+    'settings.serverExe': 'llama-server 路径（可选）',
     'settings.serverModeNote':
       '槽位越多，每人分到的速度越低、总吞吐越高。本机 24 GB 卡实测四个槽位是平衡点（见 docs/benchmarks/concurrency.md）。',
-    'settings.serverMode': 'Server mode (several people at once)',
-    'settings.serverModeHint':
-      'Host a llama-server and serve several people from multiple slots. Needs llama-server.exe; restart the service after changing this.',
-    'settings.serverParallel': 'Concurrent slots',
-    'settings.serverParallelHint':
-      'Sizes both the chat server slots and the embedding/rerank context pool (also applies in ordinary mode).',
-    'settings.serverExe': 'llama-server path',
-    'settings.serverModeNote':
-      'More slots means a slower reply each and more throughput overall. On a 24 GB card four slots is the balance point (see docs/benchmarks/concurrency.md).',
-    'settings.hfHint':
-      '自动模式先连 huggingface.co，连不上或中途断开时改用 hf-mirror.com。如果官方能连但下载很慢，直接选 HF-Mirror。',
-    'settings.hfSource': 'Model download source',
-    'settings.hfAuto': 'Auto (official first, mirror if it fails)',
-    'settings.hfMirror': 'HF-Mirror',
-    'settings.hfUpstream': 'HuggingFace official',
-    'settings.hfCustom': 'Custom endpoint',
-    'settings.hfEndpoint': 'Custom endpoint',
-    'settings.hfHint':
-      'Auto connects to huggingface.co first and switches to hf-mirror.com when that fails or drops. If the official host connects but downloads crawl, pick HF-Mirror directly.',
-    'settings.networkRestart': '修改监听地址、端口、访问令牌或下载源后，需重启服务生效。',
+    'settings.serverNoExe':
+      '未找到 llama-server.exe：请确认后端目录下的 server 文件夹完整，或在上方填写路径。',
+    'settings.networkRestart':
+      '修改监听地址、端口、访问令牌、下载源、并发槽位或聊天并发托管后，需重启服务生效。',
     'settings.update': '更新',
     'settings.current': '当前',
     'settings.latest': '最新',
@@ -636,7 +619,7 @@ const dict = {
     'update.installing': 'Updating…',
     'update.progress': 'Downloading {percent}%',
     'update.failed': 'Update failed: {error}',
-    'settings.network': 'Access & auth',
+    'settings.network': 'Network access & auth',
     'settings.bindHost': 'Bind address',
     'settings.bindLocal': 'This machine only (127.0.0.1)',
     'settings.bindAll': 'Every interface (0.0.0.0)',
@@ -646,6 +629,9 @@ const dict = {
     'settings.copy': 'Copy',
     'settings.copied': 'Copied',
     'settings.clear': 'Clear',
+    'settings.localToken': 'Require the token locally too',
+    'settings.localTokenHint':
+      'By default the token guards the network only: calls from this machine and from host.docker.internal do not need it. Tick this to require it there as well.',
     'settings.apiKeyHint':
       'Clients must send the header Authorization: Bearer <token>. Empty means no check; after regenerating, connected clients need the new one.',
     'settings.exposedNoKey':
@@ -653,8 +639,31 @@ const dict = {
     'settings.bindNeedsKey':
       'Listening on every interface (0.0.0.0) needs an access token. Generate one first, then pick 0.0.0.0; it stays on 127.0.0.1 for now.',
     'settings.exposedKey': 'Call it from another device:',
+    'settings.downloads': 'Model downloads',
+    'settings.hfSource': 'Model download source',
+    'settings.hfAuto': 'Auto (official first, mirror if it fails)',
+    'settings.hfMirror': 'HF-Mirror',
+    'settings.hfUpstream': 'HuggingFace official',
+    'settings.hfCustom': 'Custom endpoint',
+    'settings.hfEndpoint': 'Custom endpoint',
+    'settings.hfHint':
+      'Auto connects to huggingface.co first and switches to hf-mirror.com when that fails or drops. If the official host connects but downloads crawl, pick HF-Mirror directly.',
+    'settings.serving': 'Concurrency & inference engine',
+    'settings.servingHint':
+      'Off by default: chat and vision run in-process one request at a time. Turn this on to host chat/vision in llama-server with parallel slots; embedding and rerank are always concurrent on the daemon either way. Restart the service after changing it.',
+    'settings.serverMode': 'Concurrent chat hosting (llama-server)',
+    'settings.serverModeHint':
+      'Host chat/vision generation in llama-server so several requests run in parallel slots. Needs llama-server.exe; restart the service after changing it. Embedding and rerank are always concurrent and unaffected by this switch.',
+    'settings.serverParallel': 'Concurrent slots',
+    'settings.serverParallelHint':
+      'Sizes both the chat server slots and the embedding/rerank context pool (also applies in ordinary mode).',
+    'settings.serverExe': 'llama-server path (optional)',
+    'settings.serverModeNote':
+      'More slots means a slower reply each and more throughput overall. On a 24 GB card four slots is the balance point (see docs/benchmarks/concurrency.md).',
+    'settings.serverNoExe':
+      'No llama-server.exe found: check that the server folder beside the backend is intact, or set the path above.',
     'settings.networkRestart':
-      'Changes to the bind address, port, access token or download source take effect after a restart.',
+      'Changes to the bind address, port, access token, download source, concurrent slots or concurrent chat hosting take effect after a restart.',
     'settings.update': 'Update',
     'settings.current': 'Current',
     'settings.latest': 'Latest',

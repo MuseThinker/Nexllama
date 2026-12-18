@@ -528,6 +528,21 @@ onMount(() => {
         <span>{$t('settings.localToken')}</span>
       </label>
     {/if}
+    <div class="restart-row">
+      <p class="muted">{$t('settings.networkRestart')}</p>
+      <button
+        class="ghost"
+        onclick={restartDaemon}
+        disabled={daemonBusy || !hasTauri}
+        title={$t('settings.restartHint')}
+      >
+        {$t('settings.restart')}
+      </button>
+    </div>
+  </section>
+
+  <section class="card">
+    <h3>{$t('settings.downloads')}</h3>
     <label class="field">
       <span>{$t('settings.hfSource')}</span>
       <select bind:value={settings.hfSource}>
@@ -549,6 +564,11 @@ onMount(() => {
       </label>
     {/if}
     <p class="muted">{$t('settings.hfHint')}</p>
+  </section>
+
+  <section class="card">
+    <h3>{$t('settings.serving')}</h3>
+    <p class="muted">{$t('settings.servingHint')}</p>
     <label class="field">
       <span>{$t('settings.serverParallel')}</span>
       <input type="number" min="1" max="32" bind:value={settings.serverParallel} />
@@ -573,17 +593,6 @@ onMount(() => {
         <p class="warn">{$t('settings.serverNoExe')}</p>
       {/if}
     {/if}
-    <div class="restart-row">
-      <p class="muted">{$t('settings.networkRestart')}</p>
-      <button
-        class="ghost"
-        onclick={restartDaemon}
-        disabled={daemonBusy || !hasTauri}
-        title={$t('settings.restartHint')}
-      >
-        {$t('settings.restart')}
-      </button>
-    </div>
   </section>
 
   <section class="card">
