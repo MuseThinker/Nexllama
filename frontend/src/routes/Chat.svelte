@@ -407,7 +407,7 @@ async function send() {
       min_p: minP,
       repeat_penalty: repeatPenalty,
       repeat_last_n: repeatLastN,
-      max_tokens: maxTokens,
+      ...(Number(maxTokens) > 0 ? { max_tokens: Number(maxTokens) } : {}),
       speculative,
       ...(speculative ? { ngram_n: Number(ngramN), ngram_m: Number(ngramM) } : {}),
       ...(seedMode === 'fixed' ? { seed: Number(seed) } : {}),

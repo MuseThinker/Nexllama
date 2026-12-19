@@ -4618,6 +4618,38 @@ async fn forward_to_server(State(state): State<AppState>, req: Request, next: Ne
     }
 }
 
+/// Make a forwarded chat body mean the same thing to llama-server that it
+/// means to this daemon.
+///
+/// In Nexllama `max_tokens: 0` is "unlimited" (the Chat page's default).
+/// llama-server reads a numeric zero as a zero token budget: it still samples
+/// the first token, then stops, so a reply that starts with `#` looks like a
+/// one-character answer. Removing an unset/zero cap lets llama-server use its
+/// own unlimited default.
+fn normalize_server_chat_body(bytes: Vec<u8>) -> Vec<u8> {
+    let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return bytes;
+    };
+    let Some(obj) = body.as_object_mut() else {
+        return bytes;
+    };
+    let mut changed = false;
+    for key in ["max_tokens", "n_predict"] {
+        let unbounded = obj
+            .get(key)
+            .is_some_and(|v| v.is_null() || v.as_i64().is_some_and(|n| n <= 0));
+        if unbounded {
+            obj.remove(key);
+            changed = true;
+        }
+    }
+    if changed {
+        serde_json::to_vec(&body).unwrap_or(bytes)
+    } else {
+        bytes
+    }
+}
+
 async fn proxy_to(state: &AppState, req: Request, base: &str) -> Result<Response, String> {
     let (parts, body) = req.into_parts();
     let bytes = axum::body::to_bytes(body, limits::BODY_BYTES)
@@ -4628,6 +4660,11 @@ async fn proxy_to(state: &AppState, req: Request, base: &str) -> Result<Response
         .path_and_query()
         .map(|p| p.as_str())
         .unwrap_or("/v1/models");
+    let bytes = if is_server_chat_path(parts.uri.path()) {
+        normalize_server_chat_body(bytes.to_vec())
+    } else {
+        bytes.to_vec()
+    };
     let url = format!("{base}{path}");
 
     let mut outbound = state.client.request(parts.method.clone(), &url);
@@ -5393,6 +5430,19 @@ mod tests {
                 { "type": "image_url", "image_url": { "url": "data:x" } }
             ] }]
         })));
+    }
+
+    #[test]
+    fn server_chat_body_drops_zero_token_cap() {
+        let body = br#"{"messages":[],"max_tokens":0}"#.to_vec();
+        let out: serde_json::Value =
+            serde_json::from_slice(&normalize_server_chat_body(body)).unwrap();
+        assert!(out.get("max_tokens").is_none(), "{out}");
+
+        let kept = br#"{"messages":[],"max_tokens":128}"#.to_vec();
+        let out: serde_json::Value =
+            serde_json::from_slice(&normalize_server_chat_body(kept)).unwrap();
+        assert_eq!(out["max_tokens"], 128);
     }
 
     /// A size that cannot be allocated is refused here rather than handed to
